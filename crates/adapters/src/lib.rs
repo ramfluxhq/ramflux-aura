@@ -24,7 +24,10 @@ pub mod transcribe;
 pub mod tts;
 pub mod vad;
 
-pub use chat_http::tv_tcp::register_tv_tcp_port;
+pub use chat_http::tv_tcp::{
+    ActionStreamLinePayload, JevDomainScores, JevPreJudgePayload, JevQueryScores, StateTickOutcome,
+    StateTickPayload, TvPreJudgeSession, register_tv_tcp_port,
+};
 pub use echo_translator::EchoTranslator;
 pub use openai_translator::OpenAiTranslator;
 pub use tone_synth::SineToneSynthesizer;

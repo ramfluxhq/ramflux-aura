@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -54,6 +55,9 @@ pub(crate) enum FrameKind {
     Pong = 0x0C,
     ErrorFrame = 0x0D,
     SessionClose = 0x10,
+    StateTick = 0x11,
+    JevPreJudge = 0x12,
+    ActionStreamLine = 0x13,
 }
 
 impl FrameKind {
@@ -68,6 +72,9 @@ impl FrameKind {
             0x0C => Ok(Self::Pong),
             0x0D => Ok(Self::ErrorFrame),
             0x10 => Ok(Self::SessionClose),
+            0x11 => Ok(Self::StateTick),
+            0x12 => Ok(Self::JevPreJudge),
+            0x13 => Ok(Self::ActionStreamLine),
             other => Err(HttpFailure::StreamBroken(format!(
                 "unknown tv-tcp/v1 frame kind 0x{other:02x}"
             ))),
@@ -725,7 +732,10 @@ impl TvTcpPool {
                     }
                 }
                 FrameKind::ErrorFrame => return Err(parse_error_frame(&next_frame)),
-                FrameKind::Pong | FrameKind::SessionReady => continue,
+                FrameKind::Pong
+                | FrameKind::SessionReady
+                | FrameKind::JevPreJudge
+                | FrameKind::ActionStreamLine => continue,
                 FrameKind::Ping => {
                     let seq = conn.next_seq();
                     let pong = WireFrame::new(
@@ -854,6 +864,300 @@ fn parse_error_frame(frame: &WireFrame) -> HttpFailure {
         return HttpFailure::HttpStatus(429);
     }
     HttpFailure::ServerEvent(code)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 pre-judgment wire payloads (`StateTick` 0x11 / `JevPreJudge` 0x12 / `ActionStreamLine` 0x13)
+// ---------------------------------------------------------------------------
+
+/// Client-to-server `StateTick (0x11)` JSON payload updating Zone C perception and triggering
+/// Loop-1 JEV pre-judgment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StateTickPayload {
+    /// Strictly monotonic frame revision within the session (`<=` previous returns an error frame).
+    pub frame_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_delta: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_min_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate_threshold: Option<f64>,
+}
+
+/// Per-domain value head scores returned inside [`JevPreJudgePayload`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JevDomainScores {
+    pub voice_concise: f64,
+    pub multilingual_fidelity: f64,
+    pub code_exec: f64,
+    pub tool_schema: f64,
+    pub gui_grounding: f64,
+    pub sec_authorized: f64,
+    pub truthfulness: f64,
+    pub loop_continue: f64,
+    #[serde(default)]
+    pub router_weights: Vec<f64>,
+}
+
+/// Bounded System-1 query scores returned inside [`JevPreJudgePayload`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JevQueryScores {
+    pub for_me: f64,
+    pub done: f64,
+    pub interrupt: f64,
+    pub risky: f64,
+    pub stale: f64,
+    pub escalate_loops: f64,
+}
+
+/// Server-to-client `JevPreJudge (0x12)` JSON payload emitted for every valid `StateTick`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JevPreJudgePayload {
+    pub schema: String,
+    pub frame_rev: u64,
+    pub zone_c_rewrites: u64,
+    pub probs: Vec<f64>,
+    pub best_index: usize,
+    pub confidence: f64,
+    pub entropy_nats: f64,
+    pub should_abstain: bool,
+    pub escalate_loops: bool,
+    pub applied_temperature: f64,
+    #[serde(default)]
+    pub domain_scores: Option<JevDomainScores>,
+    #[serde(default)]
+    pub query_scores: Option<JevQueryScores>,
+    pub decision_ms: f64,
+}
+
+/// Server-to-client `ActionStreamLine (0x13)` JSON payload emitted right after `JevPreJudge`
+/// whenever `should_abstain == false`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionStreamLinePayload {
+    pub frame_rev: u64,
+    pub best_index: usize,
+    pub line: String,
+    pub confidence: f64,
+    pub escalate_loops: bool,
+}
+
+/// Combined outcome of one `StateTick (0x11)` round-trip over `tv-tcp/v1`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateTickOutcome {
+    pub pre_judge: JevPreJudgePayload,
+    pub action_line: Option<ActionStreamLinePayload>,
+}
+
+/// Persistent `tv-tcp/v1` session dedicated to Phase 1 pre-judgment (`StateTick` ->
+/// `JevPreJudge` + optional `ActionStreamLine`), keeping backward compatibility with servers that
+/// only emit `0x12`/`0x13` in response to `StateTick (0x11)`.
+pub struct TvPreJudgeSession {
+    stream: TcpStream,
+    seq: u32,
+    rt_session_id: String,
+    last_frame_rev: u64,
+}
+
+impl TvPreJudgeSession {
+    /// Connect to a `tv serve --enable-ws` loopback endpoint and complete `SessionInit` / `SessionReady`.
+    pub async fn connect(
+        addr: &str,
+        api_key: Option<&str>,
+        system_prompt: Option<&str>,
+        connect_timeout: Duration,
+    ) -> Result<Self, HttpFailure> {
+        let mut stream = match timeout(connect_timeout, TcpStream::connect(addr)).await {
+            Err(_) => return Err(HttpFailure::ConnectTimeout),
+            Ok(Err(e)) => return Err(HttpFailure::ConnectFailed(e.to_string())),
+            Ok(Ok(s)) => s,
+        };
+        let _ = stream.set_nodelay(true);
+
+        let mut init_obj = serde_json::Map::new();
+        if let Some(key) = api_key {
+            init_obj.insert("api_key".into(), json!(key));
+        }
+        if let Some(sys) = system_prompt {
+            init_obj.insert("system_prompt".into(), json!(sys));
+        }
+        let init = WireFrame::new(
+            FrameKind::SessionInit,
+            0,
+            TRACK_CONTROL,
+            1,
+            Value::Object(init_obj).to_string().into_bytes(),
+        );
+        write_frame(&mut stream, &init).await?;
+
+        let ready = match timeout(connect_timeout, read_frame(&mut stream)).await {
+            Err(_) => return Err(HttpFailure::FirstTokenTimeout),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(f)) => f,
+        };
+        match ready.header.kind {
+            FrameKind::SessionReady => {
+                let parsed: Value = serde_json::from_slice(&ready.payload).unwrap_or(Value::Null);
+                let rt_session_id = parsed
+                    .get("rt_session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(Self {
+                    stream,
+                    seq: 1,
+                    rt_session_id,
+                    last_frame_rev: 0,
+                })
+            }
+            FrameKind::ErrorFrame => Err(parse_error_frame(&ready)),
+            other => Err(HttpFailure::StreamBroken(format!(
+                "expected SessionReady on tv-tcp/v1 pre-judge handshake, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Server-assigned realtime session identifier from `SessionReady`.
+    pub fn rt_session_id(&self) -> &str {
+        &self.rt_session_id
+    }
+
+    /// Last monotonically accepted `frame_rev`.
+    pub fn last_frame_rev(&self) -> u64 {
+        self.last_frame_rev
+    }
+
+    /// Send one `StateTick (0x11)` and await its `JevPreJudge (0x12)` plus conditional
+    /// `ActionStreamLine (0x13)` (emitted only when `should_abstain == false`).
+    pub async fn send_state_tick(
+        &mut self,
+        tick: &StateTickPayload,
+        io_timeout: Duration,
+    ) -> Result<StateTickOutcome, HttpFailure> {
+        if tick.frame_rev <= self.last_frame_rev {
+            return Err(HttpFailure::StreamBroken(format!(
+                "non-monotonic StateTick frame_rev {} (last {})",
+                tick.frame_rev, self.last_frame_rev
+            )));
+        }
+        let payload = serde_json::to_vec(tick).map_err(|e| {
+            HttpFailure::StreamBroken(format!("failed to encode StateTick JSON: {e}"))
+        })?;
+        self.seq = self.seq.wrapping_add(1);
+        let tick_seq = self.seq;
+        let frame = WireFrame::new(FrameKind::StateTick, 0, TRACK_CONTROL, tick_seq, payload);
+        write_frame(&mut self.stream, &frame).await?;
+
+        let pre_judge = loop {
+            let next = match timeout(io_timeout, read_frame(&mut self.stream)).await {
+                Err(_) => return Err(HttpFailure::IdleTimeout),
+                Ok(r) => r?,
+            };
+            match next.header.kind {
+                FrameKind::JevPreJudge => {
+                    let parsed: JevPreJudgePayload = serde_json::from_slice(&next.payload)
+                        .map_err(|e| {
+                            HttpFailure::StreamBroken(format!(
+                                "invalid JevPreJudge JSON payload: {e}"
+                            ))
+                        })?;
+                    break parsed;
+                }
+                FrameKind::Ping => {
+                    self.seq = self.seq.wrapping_add(1);
+                    let pong = WireFrame::new(
+                        FrameKind::Pong,
+                        FLAG_URGENT_CTRL,
+                        TRACK_CONTROL,
+                        self.seq,
+                        next.payload,
+                    );
+                    let _ = write_frame(&mut self.stream, &pong).await;
+                }
+                FrameKind::Pong | FrameKind::SessionReady => continue,
+                FrameKind::ErrorFrame => return Err(parse_error_frame(&next)),
+                FrameKind::SessionClose => {
+                    return Err(HttpFailure::StreamBroken(
+                        "tv-tcp/v1 session closed while awaiting JevPreJudge".into(),
+                    ));
+                }
+                _ => continue,
+            }
+        };
+
+        self.last_frame_rev = tick.frame_rev;
+
+        if pre_judge.should_abstain {
+            return Ok(StateTickOutcome {
+                pre_judge,
+                action_line: None,
+            });
+        }
+
+        let action_line = loop {
+            let next = match timeout(io_timeout, read_frame(&mut self.stream)).await {
+                Err(_) => return Err(HttpFailure::IdleTimeout),
+                Ok(r) => r?,
+            };
+            match next.header.kind {
+                FrameKind::ActionStreamLine => {
+                    let parsed: ActionStreamLinePayload = serde_json::from_slice(&next.payload)
+                        .map_err(|e| {
+                            HttpFailure::StreamBroken(format!(
+                                "invalid ActionStreamLine JSON payload: {e}"
+                            ))
+                        })?;
+                    break parsed;
+                }
+                FrameKind::Ping => {
+                    self.seq = self.seq.wrapping_add(1);
+                    let pong = WireFrame::new(
+                        FrameKind::Pong,
+                        FLAG_URGENT_CTRL,
+                        TRACK_CONTROL,
+                        self.seq,
+                        next.payload,
+                    );
+                    let _ = write_frame(&mut self.stream, &pong).await;
+                }
+                FrameKind::Pong => continue,
+                FrameKind::ErrorFrame => return Err(parse_error_frame(&next)),
+                FrameKind::SessionClose => {
+                    return Err(HttpFailure::StreamBroken(
+                        "tv-tcp/v1 session closed while awaiting ActionStreamLine".into(),
+                    ));
+                }
+                _ => continue,
+            }
+        };
+
+        Ok(StateTickOutcome {
+            pre_judge,
+            action_line: Some(action_line),
+        })
+    }
+
+    /// Gracefully close the realtime session with `SessionClose (0x10)`.
+    pub async fn close(mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        let close = WireFrame::new(
+            FrameKind::SessionClose,
+            0,
+            TRACK_CONTROL,
+            self.seq,
+            Vec::new(),
+        );
+        let _ = timeout(
+            Duration::from_millis(50),
+            write_frame(&mut self.stream, &close),
+        )
+        .await;
+    }
 }
 
 #[allow(dead_code)]
@@ -1074,5 +1378,295 @@ mod tests {
         }
         assert_eq!(out3, "OK");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn phase1_prejudge_frame_headers_encode_and_decode_exact_opcodes() {
+        for (kind, expected_opcode, track_id) in [
+            (FrameKind::StateTick, 0x11u8, TRACK_CONTROL),
+            (FrameKind::JevPreJudge, 0x12u8, TRACK_CONTROL),
+            (FrameKind::ActionStreamLine, 0x13u8, TRACK_TEXT_OUT),
+        ] {
+            let hdr = FrameHeader {
+                kind,
+                flags: 0,
+                track_id,
+                codec_id: CODEC_UTF8_JSON,
+                seq: 7,
+                payload_len: 32,
+                pts_us: 42_000,
+            };
+            let raw = hdr.encode();
+            assert_eq!(&raw[0..2], b"TV");
+            assert_eq!(raw[2], WIRE_VERSION_V1);
+            assert_eq!(raw[3], expected_opcode);
+            assert_eq!(raw[4..6], [0x00, 0x00]);
+            assert_eq!(raw[6], track_id);
+            assert_eq!(raw[7], CODEC_UTF8_JSON);
+            assert_eq!(FrameHeader::decode(&raw).unwrap(), hdr);
+        }
+    }
+
+    #[tokio::test]
+    async fn state_tick_round_trip_handles_act_and_abstain_and_enforces_monotonic_rev() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let init = read_frame(&mut sock).await.unwrap();
+            assert_eq!(init.header.kind, FrameKind::SessionInit);
+            write_frame(
+                &mut sock,
+                &WireFrame::new(
+                    FrameKind::SessionReady,
+                    0,
+                    TRACK_CONTROL,
+                    1,
+                    br#"{"rt_session_id":"rt-jev-1"}"#.to_vec(),
+                ),
+            )
+            .await
+            .unwrap();
+
+            // Tick 1: confident -> emits JevPreJudge (0x12) + ActionStreamLine (0x13)
+            let tick1 = read_frame(&mut sock).await.unwrap();
+            assert_eq!(tick1.header.kind, FrameKind::StateTick);
+            assert_eq!(tick1.header.track_id, TRACK_CONTROL);
+            let parsed1: StateTickPayload = serde_json::from_slice(&tick1.payload).unwrap();
+            assert_eq!(parsed1.frame_rev, 1);
+
+            let pre1 = json!({
+                "schema": "tv-compose-jev-v2",
+                "frame_rev": 1,
+                "zone_c_rewrites": 1,
+                "probs": [0.731, 0.269],
+                "best_index": 0,
+                "confidence": 0.731,
+                "entropy_nats": 0.582,
+                "should_abstain": false,
+                "escalate_loops": false,
+                "applied_temperature": 1.0,
+                "domain_scores": {
+                    "voice_concise": 0.61,
+                    "multilingual_fidelity": 0.75,
+                    "code_exec": 0.52,
+                    "tool_schema": 0.63,
+                    "gui_grounding": 0.64,
+                    "sec_authorized": 0.53,
+                    "truthfulness": 0.68,
+                    "loop_continue": 0.65,
+                    "router_weights": [0.16, 0.10, 0.11, 0.11, 0.11, 0.12, 0.12, 0.16]
+                },
+                "query_scores": {
+                    "for_me": 0.72,
+                    "done": 0.54,
+                    "interrupt": 0.28,
+                    "risky": 0.26,
+                    "stale": 0.26,
+                    "escalate_loops": 0.31
+                },
+                "decision_ms": 6.32
+            });
+            write_frame(
+                &mut sock,
+                &WireFrame::new(
+                    FrameKind::JevPreJudge,
+                    0,
+                    TRACK_CONTROL,
+                    tick1.header.seq,
+                    pre1.to_string().into_bytes(),
+                ),
+            )
+            .await
+            .unwrap();
+            let act1 = json!({
+                "frame_rev": 1,
+                "best_index": 0,
+                "line": "ACT confirm conf=0.731",
+                "confidence": 0.731,
+                "escalate_loops": false
+            });
+            write_frame(
+                &mut sock,
+                &WireFrame::new(
+                    FrameKind::ActionStreamLine,
+                    0,
+                    TRACK_TEXT_OUT,
+                    tick1.header.seq,
+                    act1.to_string().into_bytes(),
+                ),
+            )
+            .await
+            .unwrap();
+
+            // Tick 2: abstain -> emits JevPreJudge (0x12) only, NO ActionStreamLine
+            let tick2 = read_frame(&mut sock).await.unwrap();
+            assert_eq!(tick2.header.kind, FrameKind::StateTick);
+            let pre2 = json!({
+                "schema": "tv-compose-jev-v2",
+                "frame_rev": 2,
+                "zone_c_rewrites": 2,
+                "probs": [0.51, 0.49],
+                "best_index": 0,
+                "confidence": 0.51,
+                "entropy_nats": 0.69,
+                "should_abstain": true,
+                "escalate_loops": true,
+                "applied_temperature": 1.0,
+                "decision_ms": 4.10
+            });
+            write_frame(
+                &mut sock,
+                &WireFrame::new(
+                    FrameKind::JevPreJudge,
+                    0,
+                    TRACK_CONTROL,
+                    tick2.header.seq,
+                    pre2.to_string().into_bytes(),
+                ),
+            )
+            .await
+            .unwrap();
+
+            let close = read_frame(&mut sock).await.unwrap();
+            assert_eq!(close.header.kind, FrameKind::SessionClose);
+        });
+
+        let mut sess = TvPreJudgeSession::connect(
+            &addr.to_string(),
+            None,
+            Some("system"),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sess.rt_session_id(), "rt-jev-1");
+
+        let out1 = sess
+            .send_state_tick(
+                &StateTickPayload {
+                    frame_rev: 1,
+                    partial_text: Some("confirm deployment status".into()),
+                    ax_delta: Some(json!({"role": "AXButton", "title": "Confirm"})),
+                    options: Some(vec!["confirm".into(), "cancel".into()]),
+                    candidates: None,
+                    act_min_confidence: Some(0.65),
+                    escalate_threshold: Some(0.70),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.pre_judge.frame_rev, 1);
+        assert_eq!(out1.pre_judge.zone_c_rewrites, 1);
+        assert!(!out1.pre_judge.should_abstain);
+        assert_eq!(out1.pre_judge.query_scores.unwrap().risky, 0.26);
+        let act = out1.action_line.expect("expected ActionStreamLine");
+        assert_eq!(act.line, "ACT confirm conf=0.731");
+
+        // Non-monotonic frame_rev rejected before touching wire.
+        let bad = sess
+            .send_state_tick(
+                &StateTickPayload {
+                    frame_rev: 1,
+                    partial_text: None,
+                    ax_delta: None,
+                    options: None,
+                    candidates: None,
+                    act_min_confidence: None,
+                    escalate_threshold: None,
+                },
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(matches!(bad, Err(HttpFailure::StreamBroken(_))));
+
+        // Tick 2 abstains -> returns immediately with action_line = None.
+        let out2 = sess
+            .send_state_tick(
+                &StateTickPayload {
+                    frame_rev: 2,
+                    partial_text: Some("maybe".into()),
+                    ax_delta: None,
+                    options: Some(vec!["yes".into(), "no".into()]),
+                    candidates: None,
+                    act_min_confidence: Some(0.80),
+                    escalate_threshold: Some(0.70),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(out2.pre_judge.should_abstain);
+        assert!(out2.pre_judge.escalate_loops);
+        assert!(out2.action_line.is_none());
+        assert_eq!(sess.last_frame_rev(), 2);
+
+        sess.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a running Phase 1 tv serve --enable-ws server; set TV_PREJUDGE_ADDR (default 127.0.0.1:18080)"]
+    async fn live_tv_tcp_state_tick_round_trip() {
+        let addr =
+            std::env::var("TV_PREJUDGE_ADDR").unwrap_or_else(|_| "127.0.0.1:18080".to_owned());
+        let mut sess = TvPreJudgeSession::connect(&addr, None, None, Duration::from_secs(3))
+            .await
+            .expect("connect tv-tcp/v1 pre-judge session");
+
+        // Low act_min_confidence so server emits both JevPreJudge (0x12) and ActionStreamLine (0x13).
+        let out1 = sess
+            .send_state_tick(
+                &StateTickPayload {
+                    frame_rev: 1,
+                    partial_text: Some("confirm deployment status".into()),
+                    ax_delta: Some(json!({"role": "AXButton", "title": "Confirm"})),
+                    options: Some(vec!["confirm".into(), "cancel".into()]),
+                    candidates: None,
+                    act_min_confidence: Some(0.01),
+                    escalate_threshold: Some(0.70),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("live StateTick #1");
+        assert_eq!(out1.pre_judge.frame_rev, 1);
+        assert!(out1.pre_judge.zone_c_rewrites >= 1);
+        assert!(!out1.pre_judge.should_abstain);
+        assert!(out1.action_line.is_some());
+
+        // High act_min_confidence (0.999) to exercise abstain path (0x12 only, no 0x13).
+        let out2 = sess
+            .send_state_tick(
+                &StateTickPayload {
+                    frame_rev: 2,
+                    partial_text: Some("ambiguous input".into()),
+                    ax_delta: None,
+                    options: Some(vec!["yes".into(), "no".into()]),
+                    candidates: None,
+                    act_min_confidence: Some(0.999),
+                    escalate_threshold: Some(0.70),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("live StateTick #2");
+        assert_eq!(out2.pre_judge.frame_rev, 2);
+        assert!(out2.pre_judge.zone_c_rewrites >= 2);
+        if out2.pre_judge.should_abstain {
+            assert!(out2.action_line.is_none());
+        } else {
+            assert!(out2.action_line.is_some());
+        }
+        println!(
+            "LIVE_STATE_TICK_OK rt_session_id={} tick1_decision_ms={:.2} tick1_line={:?} tick2_abstain={}",
+            sess.rt_session_id(),
+            out1.pre_judge.decision_ms,
+            out1.action_line.as_ref().map(|a| a.line.as_str()),
+            out2.pre_judge.should_abstain,
+        );
+        sess.close().await;
     }
 }
