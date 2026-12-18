@@ -31,6 +31,7 @@
 pub mod adapter;
 pub mod assistant;
 pub mod call;
+pub mod companion;
 pub mod driver;
 pub mod interpret;
 pub mod pipeline;

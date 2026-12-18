@@ -1,0 +1,710 @@
+//! Desktop companion & mobile realtime passthrough protocol (`aura-companion/v1`).
+//!
+//! Defines the wire contract shared across mobile clients (`ramflux-ios` / `ramflux-android`),
+//! the Ramflux Aura desktop companion layer (WebRTC / low-latency media + desktop context +
+//! Skydive physical safety anchor), and downstream local `tv` + `prx` backends.
+//!
+//! Key alignment guarantees:
+//! - PRX Gateway `RfMessage` payloads strictly adhere to `#[serde(deny_unknown_fields)]`:
+//!   desktop context is sanitized and embedded inside `message`, while high-frequency control
+//!   frames (`StateTick`, `EnvelopeFence`, `SixClocksSampleUs`, approvals, E-stop) travel over
+//!   the dedicated `aura-companion/v1` control channel and never pollute conversation KV.
+//! - Field names align with `bridge_v1` JSON-RPC 2.0 (`session_key`, `client_message_id`,
+//!   `reply_to`, `deliver`, `chat`, `sender`, `approval_id`, `provider_waiting`).
+//! - Timing fields carry monotonic microseconds (`six_clocks_t0_us`, `*_us`) on the wire with
+//!   explicit conversion to millisecond breakdowns (`SixClocksBreakdownMs`) for PRX telemetry.
+
+use serde::{Deserialize, Serialize};
+
+/// Wire protocol version identifier for the desktop companion passthrough channel.
+pub const COMPANION_PROTOCOL_VERSION: &str = "aura-companion/v1";
+
+/// Default pointer deadband (in logical pixels) for detecting local physical mouse takeover.
+pub const DEFAULT_PHYSICAL_POINTER_DELTA_PX: u32 = 12;
+
+/// Default debounce window (in milliseconds) for local physical takeover events.
+pub const DEFAULT_PHYSICAL_DEBOUNCE_MS: u64 = 40;
+
+/// Maximum interval (in milliseconds) between two `Esc` presses to trigger immediate E-stop.
+pub const DEFAULT_DOUBLE_ESC_WINDOW_MS: u64 = 400;
+
+/// Target upper bound (in milliseconds) for physical E-stop actuation latency.
+pub const TARGET_EMERGENCY_STOP_LATENCY_MS: u64 = 15;
+
+// ---------------------------------------------------------------------------
+// Session key helpers (PRX Gateway compatible: `[A-Za-z0-9_-]{8,128}`, never `console-`)
+// ---------------------------------------------------------------------------
+
+/// Build a PRX-compatible `session_key` for a paired mobile companion conversation:
+/// `aura_mobile_{device_id}_{conv_id}`.
+pub fn companion_session_key(device_id: &str, conv_id: &str) -> String {
+    let dev = sanitize_key_segment(device_id);
+    let conv = sanitize_key_segment(conv_id);
+    let dev = if dev.is_empty() { "dev" } else { dev.as_str() };
+    let conv = if conv.is_empty() {
+        "conv"
+    } else {
+        conv.as_str()
+    };
+    let mut key = format!("aura_mobile_{dev}_{conv}");
+    if key.len() > 128 {
+        key.truncate(128);
+    }
+    key
+}
+
+/// Validate that a session key satisfies PRX Gateway caller key rules:
+/// `[A-Za-z0-9_-]{8,128}` and never starting with the reserved `console-` prefix.
+pub fn is_valid_prx_session_key(key: &str) -> bool {
+    (8..=128).contains(&key.len())
+        && !key.starts_with("console-")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn sanitize_key_segment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Core vocabulary
+// ---------------------------------------------------------------------------
+
+/// Client platform originating or participating in a companion session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    Ios,
+    Android,
+    Desktop,
+}
+
+/// Underlying transport carrying the companion audio and control channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportChannel {
+    /// Full-duplex WebRTC (Opus 20 ms audio + ordered/unordered DataChannels + optional dirty tiles).
+    WebRtc,
+    /// Same-host loopback binary TCP (`tv-tcp/v1` / local bridge).
+    LoopbackTcp,
+    /// Direct LAN fallback when WebRTC ICE is unavailable on a trusted local network.
+    LanDirect,
+}
+
+/// Explicit least-privilege capability scopes negotiated during companion pairing/handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityScope {
+    /// Bidirectional realtime voice conversation.
+    Voice,
+    /// Receive sanitized foreground desktop context summaries.
+    DesktopContext,
+    /// Observe desktop accessibility deltas / dirty tiles (read-only).
+    SkydiveObserve,
+    /// Dispatch desktop actions subject to safety mode and confirmation gates.
+    SkydiveAct,
+    /// Route execution turns and context sync to the local PRX Gateway.
+    PrxAgent,
+}
+
+/// Origin of a control, confirmation, or resume request.
+///
+/// Mirrors PRX `SkydiveSafetyController`'s `ActorOrigin` so neither layer permits automated
+/// callers (`Model`, `Mcp`, `RemoteClient`) to self-confirm destructive actions or clear stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorOrigin {
+    /// Physical user at the local desktop (keyboard/mouse/local confirm dialog).
+    LocalPhysical,
+    /// Authenticated paired mobile device (`ramflux-ios` / `ramflux-android`).
+    PairedMobile,
+    /// Unverified or generic remote network client.
+    RemoteClient,
+    /// Local or remote LLM / JEV inference output.
+    Model,
+    /// External MCP tool caller (`prx skydive mcp`).
+    Mcp,
+}
+
+impl ActorOrigin {
+    /// Returns `true` only for origins permitted to satisfy local physical confirmation.
+    pub const fn is_local_physical(self) -> bool {
+        matches!(self, Self::LocalPhysical)
+    }
+
+    /// Automated and untrusted remote origins may never self-confirm destructive actions or
+    /// clear safety stops (`Paused` / `EmergencyStopped`).
+    pub const fn is_automated_or_untrusted(self) -> bool {
+        matches!(self, Self::Model | Self::Mcp | Self::RemoteClient)
+    }
+}
+
+/// Execution safety mode governing desktop actions (aligned with PRX `ControlSafetyMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlSafetyMode {
+    /// Evaluate and log actions without actuating the desktop.
+    #[default]
+    DryRun,
+    /// Visual highlight / annotation only (never clicks or types).
+    Guide,
+    /// Background automation that does not steal the physical cursor.
+    Background,
+    /// Full desktop actuation (destructive actions default to local physical confirmation).
+    Drive,
+}
+
+/// Risk tier assigned to a proposed desktop or agent action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    /// Read-only or easily reversible action.
+    Low,
+    /// State-mutating UI action requiring mode allowance and fresh envelope.
+    Elevated,
+    /// File deletion, outbound messaging, destructive shell, or OS permission changes.
+    Destructive,
+}
+
+/// PRX Gateway delivery mode (`deliver` field in `RfMessage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliverMode {
+    /// Execute a full PRX agent turn (`POST /api/sessions/{id}/message?mode=async`).
+    Turn,
+    /// Append sanitized chitchat/context to PRX history without triggering an LLM or tool call.
+    Context,
+}
+
+/// Turn status vocabulary aligned with `bridge_v1` (`turn.status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatusKind {
+    Queued,
+    ProviderWaiting,
+    Streaming,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+// ---------------------------------------------------------------------------
+// Staleness envelope, dirty tiles, and privacy sanitization
+// ---------------------------------------------------------------------------
+
+/// Monotonic frame fence preventing stale coordinate clicks after window focus or UI changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvelopeFence {
+    /// Monotonic `frame_rev` the action was computed against.
+    pub expected_frame_rev: u64,
+    /// Maximum tolerated age (ms) between capture and actuation.
+    pub max_staleness_ms: u64,
+}
+
+/// Bounding box and content hash for one changed video tile on the WebRTC perception stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyTileRef {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub tile_hash: String,
+}
+
+/// Desktop perception snapshot captured at the Aura companion ingress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopContextSnapshot {
+    /// Strictly increasing frame revision for staleness fencing.
+    pub frame_rev: u64,
+    /// Monotonic capture timestamp in microseconds.
+    pub captured_at_us: u64,
+    /// Foreground application bundle identifier (e.g. `com.apple.Terminal`).
+    pub app_bundle_id: String,
+    /// Foreground window title (stripped when redacted).
+    pub window_title: String,
+    /// Optional accessibility tree text delta (stripped when redacted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_delta: Option<String>,
+    /// Changed screen tiles since the prior `frame_rev` (stripped when redacted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_tiles: Vec<DirtyTileRef>,
+    /// True whenever macOS `AXSecureTextField` / OS secure input is active.
+    #[serde(default)]
+    pub secure_input: bool,
+    /// Set to `true` after the privacy filter strips sensitive content.
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+/// Ingress privacy filter that strips excluded apps and password fields before data leaves Aura.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyFilter {
+    /// Bundle IDs or app identifiers whose window titles, AX trees, and screen tiles are never
+    /// forwarded to `tv` or `prx`.
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for PrivacyFilter {
+    fn default() -> Self {
+        Self {
+            excluded_apps: vec![
+                "com.apple.keychainaccess".into(),
+                "com.1password.1password".into(),
+                "com.bitwarden.desktop".into(),
+                "com.apple.Passwords".into(),
+            ],
+        }
+    }
+}
+
+impl PrivacyFilter {
+    /// Create a privacy filter with custom excluded bundle IDs.
+    pub fn new(excluded_apps: Vec<String>) -> Self {
+        Self { excluded_apps }
+    }
+
+    /// Returns `true` if `bundle_id` is blocked by this privacy filter.
+    pub fn is_excluded_app(&self, bundle_id: &str) -> bool {
+        let lower = bundle_id.trim().to_ascii_lowercase();
+        self.excluded_apps
+            .iter()
+            .any(|ex| ex.trim().to_ascii_lowercase() == lower)
+    }
+
+    /// Hard-strip sensitive fields when `secure_input` is set or the foreground app is excluded.
+    pub fn sanitize_snapshot(&self, snapshot: &DesktopContextSnapshot) -> DesktopContextSnapshot {
+        if snapshot.secure_input || self.is_excluded_app(&snapshot.app_bundle_id) {
+            return DesktopContextSnapshot {
+                frame_rev: snapshot.frame_rev,
+                captured_at_us: snapshot.captured_at_us,
+                app_bundle_id: "[REDACTED_APP]".into(),
+                window_title: String::new(),
+                ax_delta: None,
+                dirty_tiles: Vec::new(),
+                secure_input: snapshot.secure_input,
+                redacted: true,
+            };
+        }
+        snapshot.clone()
+    }
+}
+
+/// Format a sanitized desktop context snapshot into a compact structured text block suitable for
+/// embedding inside `RfMessagePayload::message` without adding unknown top-level JSON fields.
+pub fn format_sanitized_context_block(snapshot: &DesktopContextSnapshot) -> String {
+    if snapshot.redacted || snapshot.secure_input {
+        return format!(
+            "[Desktop context frame_rev={} redacted=true reason=privacy_or_secure_input]",
+            snapshot.frame_rev
+        );
+    }
+    let mut out = format!(
+        "[Desktop context frame_rev={} app={} window=\"{}\"]",
+        snapshot.frame_rev, snapshot.app_bundle_id, snapshot.window_title
+    );
+    if let Some(ax) = &snapshot.ax_delta
+        && !ax.trim().is_empty()
+    {
+        out.push('\n');
+        out.push_str(ax.trim());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Six Clocks telemetry (wire microseconds -> PRX millisecond breakdown)
+// ---------------------------------------------------------------------------
+
+/// Six Clocks per-turn latency sample in monotonic microseconds (`aura-companion/v1` wire unit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SixClocksSampleUs {
+    /// Monotonic microsecond origin timestamp when observation started.
+    pub six_clocks_t0_us: u64,
+    pub observation_us: u64,
+    pub transport_us: u64,
+    pub inference_us: u64,
+    pub dispatch_us: u64,
+    pub app_response_us: u64,
+    pub feedback_us: u64,
+}
+
+/// Millisecond projection matching PRX's `SixClocksBreakdown` telemetry persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SixClocksBreakdownMs {
+    pub observation_ms: f64,
+    pub transport_ms: f64,
+    pub inference_ms: f64,
+    pub dispatch_ms: f64,
+    pub app_response_ms: f64,
+    pub feedback_ms: f64,
+    pub total_ms: f64,
+}
+
+impl SixClocksSampleUs {
+    /// Total end-to-end duration in microseconds.
+    pub const fn total_us(&self) -> u64 {
+        self.observation_us
+            .saturating_add(self.transport_us)
+            .saturating_add(self.inference_us)
+            .saturating_add(self.dispatch_us)
+            .saturating_add(self.app_response_us)
+            .saturating_add(self.feedback_us)
+    }
+
+    /// Convert wire microsecond durations into PRX millisecond breakdown fields.
+    pub fn to_ms(&self) -> SixClocksBreakdownMs {
+        let to_ms = |us: u64| us as f64 / 1000.0;
+        SixClocksBreakdownMs {
+            observation_ms: to_ms(self.observation_us),
+            transport_ms: to_ms(self.transport_us),
+            inference_ms: to_ms(self.inference_us),
+            dispatch_ms: to_ms(self.dispatch_us),
+            app_response_ms: to_ms(self.app_response_us),
+            feedback_ms: to_ms(self.feedback_us),
+            total_ms: to_ms(self.total_us()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Human confirmation proofs
+// ---------------------------------------------------------------------------
+
+/// Verification mechanism backing a [`HumanConfirmProof`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConfirmMethod {
+    /// Confirmed directly on the local desktop via physical input.
+    LocalPhysicalConfirm,
+    /// Confirmed on a paired mobile device via local biometric/PIN signing over `confirm_nonce`.
+    MobileBiometricSigned {
+        device_id: String,
+        confirm_nonce: String,
+        signature_hex: String,
+    },
+}
+
+/// Unbypassable proof that a human approved a gated action or cleared a safety stop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanConfirmProof {
+    pub approval_id: String,
+    pub origin: ActorOrigin,
+    pub method: ConfirmMethod,
+    pub confirmed_at_ms: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Strict PRX Gateway RfMessage payload (`#[serde(deny_unknown_fields)]`)
+// ---------------------------------------------------------------------------
+
+/// Chat kind accepted by PRX `RfMessage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RfChatKind {
+    Dm,
+    Group,
+}
+
+/// `chat` object accepted by PRX `RfMessage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RfChat {
+    pub id: String,
+    pub kind: RfChatKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub member_count: u32,
+}
+
+/// `sender` object accepted by PRX `RfMessage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RfSender {
+    pub principal_id: String,
+    pub display: String,
+}
+
+/// Strict PRX Gateway `POST /api/sessions/{id}/message` body (`#[serde(deny_unknown_fields)]`).
+///
+/// Never add extra top-level metadata fields here; PRX rejects unknown fields with HTTP 400.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RfMessagePayload {
+    pub client_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub deliver: DeliverMode,
+    pub message: String,
+    pub chat: RfChat,
+    pub sender: RfSender,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    #[serde(rename = "reply_to", default, skip_serializing_if = "Option::is_none")]
+    pub reply_target: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Companion wire frames (DataChannel / low-latency control plane)
+// ---------------------------------------------------------------------------
+
+/// Handshake request from a mobile or desktop client entering the Aura companion layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionAuthRequest {
+    pub protocol_version: String,
+    pub device_id: String,
+    pub client_kind: ClientKind,
+    pub transport: TransportChannel,
+    /// Short-lived session token derived from owner pairing credentials.
+    pub session_token: String,
+    pub requested_scopes: Vec<CapabilityScope>,
+}
+
+/// Proposed desktop/agent action routed through the companion safety gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedAction {
+    pub approval_id: String,
+    pub action_line: String,
+    pub risk_level: RiskLevel,
+    pub origin: ActorOrigin,
+    pub fence: EnvelopeFence,
+    /// Whether the action only highlights/annotates (permitted in `Guide` mode).
+    #[serde(default)]
+    pub is_annotation_only: bool,
+}
+
+/// Top-level `aura-companion/v1` control-plane frame exchanged over WebRTC DataChannel or local IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CompanionFrame {
+    /// Pair/authenticate a mobile or desktop client with explicit capability scopes.
+    AuthRequest(CompanionAuthRequest),
+    /// Handshake accepted with granted scopes and PRX-compatible `session_key`.
+    AuthAccepted {
+        protocol_version: String,
+        session_key: String,
+        granted_scopes: Vec<CapabilityScope>,
+        safety_mode: ControlSafetyMode,
+    },
+    /// Handshake rejected.
+    AuthRejected { reason: String },
+    /// Spoken or typed user utterance entering the fast/slow router.
+    VoiceUtterance {
+        session_key: String,
+        client_message_id: String,
+        text: String,
+        #[serde(rename = "reply_to", default, skip_serializing_if = "Option::is_none")]
+        reply_target: Option<String>,
+        six_clocks_t0_us: u64,
+    },
+    /// Sanitized desktop perception tick (DataChannel only, never HTTP `/message`).
+    StateTick {
+        session_key: String,
+        snapshot: DesktopContextSnapshot,
+    },
+    /// Proposed desktop action subject to mode, staleness fence, and confirmation gates.
+    ActionDispatch {
+        session_key: String,
+        action: ProposedAction,
+    },
+    /// `approval.request` aligned with `bridge_v1`.
+    #[serde(rename = "approval.request")]
+    ApprovalRequest {
+        approval_id: String,
+        session_key: String,
+        action_summary: String,
+        risk_level: RiskLevel,
+        fence: EnvelopeFence,
+        requires_local_physical: bool,
+        confirm_nonce: String,
+    },
+    /// `approval.decision` aligned with `bridge_v1`.
+    #[serde(rename = "approval.decision")]
+    ApprovalDecision {
+        approval_id: String,
+        approved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<HumanConfirmProof>,
+    },
+    /// `approval.resolved` aligned with `bridge_v1`.
+    #[serde(rename = "approval.resolved")]
+    ApprovalResolved {
+        approval_id: String,
+        approved: bool,
+        reason: String,
+    },
+    /// `turn.cancel` aligned with `bridge_v1` (barge-in from mobile or desktop).
+    #[serde(rename = "turn.cancel")]
+    TurnCancel {
+        session_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_end_ms: Option<u64>,
+        origin: ActorOrigin,
+    },
+    /// `turn.status` aligned with `bridge_v1` (includes `provider_waiting`).
+    #[serde(rename = "turn.status")]
+    TurnStatus {
+        session_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        status: TurnStatusKind,
+    },
+    /// Local physical mouse/keyboard takeover detected beyond deadband.
+    PhysicalTakeover { pointer_delta_px: u32, at_ms: u64 },
+    /// Immediate emergency stop (e.g., double-Esc within `<15 ms` actuation budget).
+    EmergencyStop {
+        origin: ActorOrigin,
+        reason: String,
+        at_ms: u64,
+    },
+    /// Explicit resume request to exit `Paused` or `EmergencyStopped`.
+    ResumeSession { proof: HumanConfirmProof },
+    /// Six Clocks telemetry sample emitted after turn/action completion.
+    SixClocksReport {
+        session_key: String,
+        sample: SixClocksSampleUs,
+    },
+    /// Graceful session termination.
+    Close { session_key: String, reason: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_session_key_is_prx_compliant() {
+        let key = companion_session_key("iphone 16:pro", "conv/001");
+        assert_eq!(key, "aura_mobile_iphone_16_pro_conv_001");
+        assert!(is_valid_prx_session_key(&key));
+        assert!(!is_valid_prx_session_key("console-abc12345"));
+        assert!(!is_valid_prx_session_key("short"));
+    }
+
+    #[test]
+    fn privacy_filter_hard_strips_excluded_apps_and_secure_input() {
+        let filter = PrivacyFilter::default();
+        let snap = DesktopContextSnapshot {
+            frame_rev: 42,
+            captured_at_us: 1_000_000,
+            app_bundle_id: "com.1password.1password".into(),
+            window_title: "Vault - Bank".into(),
+            ax_delta: Some("AXTextField value=secret".into()),
+            dirty_tiles: vec![DirtyTileRef {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+                tile_hash: "deadbeef".into(),
+            }],
+            secure_input: false,
+            redacted: false,
+        };
+        let sanitized = filter.sanitize_snapshot(&snap);
+        assert!(sanitized.redacted);
+        assert_eq!(sanitized.app_bundle_id, "[REDACTED_APP]");
+        assert!(sanitized.window_title.is_empty());
+        assert!(sanitized.ax_delta.is_none());
+        assert!(sanitized.dirty_tiles.is_empty());
+
+        let pw_snap = DesktopContextSnapshot {
+            app_bundle_id: "com.apple.Safari".into(),
+            secure_input: true,
+            ..snap
+        };
+        let sanitized_pw = filter.sanitize_snapshot(&pw_snap);
+        assert!(sanitized_pw.redacted);
+        assert!(sanitized_pw.ax_delta.is_none());
+        assert!(format_sanitized_context_block(&sanitized_pw).contains("redacted=true"));
+    }
+
+    #[test]
+    fn rf_message_payload_rejects_unknown_fields_matching_prx_gateway() {
+        let payload = RfMessagePayload {
+            client_message_id: "aura-msg-1".into(),
+            agent: None,
+            deliver: DeliverMode::Context,
+            message: "[Desktop context frame_rev=7 app=com.apple.Safari window=\"Docs\"]".into(),
+            chat: RfChat {
+                id: "ramflux-aura-companion".into(),
+                kind: RfChatKind::Dm,
+                title: Some("Ramflux Aura".into()),
+                member_count: 2,
+            },
+            sender: RfSender {
+                principal_id: "owner".into(),
+                display: "Owner".into(),
+            },
+            mentions: Vec::new(),
+            reply_target: Some("msg-0".into()),
+        };
+        let json_str = serde_json::to_string(&payload).unwrap();
+        assert!(json_str.contains("\"reply_to\":\"msg-0\""));
+        assert!(!json_str.contains("reply_target"));
+        let decoded: RfMessagePayload = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded, payload);
+
+        // Must reject unknown top-level metadata fields just like PRX Gateway.
+        let bad = r#"{"client_message_id":"1","deliver":"turn","message":"hi","chat":{"id":"c","kind":"dm","member_count":2},"sender":{"principal_id":"owner","display":"Owner"},"six_clocks":{}}"#;
+        assert!(serde_json::from_str::<RfMessagePayload>(bad).is_err());
+    }
+
+    #[test]
+    fn six_clocks_converts_microseconds_to_milliseconds() {
+        let sample = SixClocksSampleUs {
+            six_clocks_t0_us: 99_000_000,
+            observation_us: 5_200,
+            transport_us: 1_800,
+            inference_us: 14_500,
+            dispatch_us: 1_500,
+            app_response_us: 12_000,
+            feedback_us: 3_000,
+        };
+        assert_eq!(sample.total_us(), 38_000);
+        let ms = sample.to_ms();
+        assert!((ms.observation_ms - 5.2).abs() < 1e-6);
+        assert!((ms.total_ms - 38.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bridge_v1_frame_tags_round_trip() {
+        let frame = CompanionFrame::TurnStatus {
+            session_key: companion_session_key("ios01", "chat99"),
+            run_id: Some("run-42".into()),
+            status: TurnStatusKind::ProviderWaiting,
+        };
+        let raw = serde_json::to_string(&frame).unwrap();
+        assert!(raw.contains("\"type\":\"turn.status\""));
+        assert!(raw.contains("\"status\":\"provider_waiting\""));
+        let back: CompanionFrame = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, frame);
+
+        let req = CompanionFrame::ApprovalRequest {
+            approval_id: "appr-7".into(),
+            session_key: companion_session_key("ios01", "chat99"),
+            action_summary: "delete temp file".into(),
+            risk_level: RiskLevel::Destructive,
+            fence: EnvelopeFence {
+                expected_frame_rev: 12,
+                max_staleness_ms: 500,
+            },
+            requires_local_physical: true,
+            confirm_nonce: "nonce-xyz".into(),
+        };
+        let req_raw = serde_json::to_string(&req).unwrap();
+        assert!(req_raw.contains("\"type\":\"approval.request\""));
+        assert!(req_raw.contains("\"approval_id\":\"appr-7\""));
+        let req_back: CompanionFrame = serde_json::from_str(&req_raw).unwrap();
+        assert_eq!(req_back, req);
+    }
+}

@@ -4,6 +4,7 @@
 //! and all events the backend can emit, plus supporting types for device info,
 //! error codes, and contract versioning.
 
+pub mod companion;
 #[cfg(any(test, feature = "test-double"))]
 pub mod mock;
 pub mod transport;
