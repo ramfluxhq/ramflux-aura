@@ -112,6 +112,7 @@ fn advertises_tv_tcp(health_body: &str) -> bool {
         "\"backend\":\"metal-gemma4\"",
         "\"backend\":\"metal-gemma3\"",
         "\"backend\":\"metal-hunyuan-dense\"",
+        "\"backend\":\"metal-inkling2\"",
         "\"backend\":\"metal-qwen3\"",
         "\"backend\":\"metal-qwen4\"",
         "\"backend\":\"cuda-gemma4\"",
@@ -352,5 +353,18 @@ mod tests {
             ),
             PortState::Foreign
         );
+    }
+
+    #[test]
+    fn advertises_tv_tcp_enables_verified_metal_inkling2_and_rejects_unverified_backends() {
+        assert!(advertises_tv_tcp(
+            r#"{"status":"ok","backend":"metal-inkling2","tcp_ws_ready":true}"#
+        ));
+        assert!(!advertises_tv_tcp(
+            r#"{"status":"ok","backend":"metal-inkling2","tcp_ws_ready":false}"#
+        ));
+        assert!(!advertises_tv_tcp(
+            r#"{"status":"ok","backend":"gpu-resident","tcp_ws_ready":true}"#
+        ));
     }
 }
