@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 /// Wire protocol version identifier for the desktop companion passthrough channel.
 pub const COMPANION_PROTOCOL_VERSION: &str = "aura-companion/v1";
 
+/// Required minimum context window baseline (1M tokens) advertised during companion handshake.
+pub const COMPANION_BASELINE_CONTEXT_TOKENS: u32 = 1_048_576;
+
 /// Default pointer deadband (in logical pixels) for detecting local physical mouse takeover.
 pub const DEFAULT_PHYSICAL_POINTER_DELTA_PX: u32 = 12;
 
@@ -466,6 +469,13 @@ pub struct CompanionAuthRequest {
     /// Short-lived session token derived from owner pairing credentials.
     pub session_token: String,
     pub requested_scopes: Vec<CapabilityScope>,
+    /// Logical context window baseline in tokens (must be `>= 1_048_576`).
+    #[serde(default = "default_baseline_context_tokens")]
+    pub baseline_context_tokens: u32,
+}
+
+const fn default_baseline_context_tokens() -> u32 {
+    COMPANION_BASELINE_CONTEXT_TOKENS
 }
 
 /// Proposed desktop/agent action routed through the companion safety gate.
@@ -479,6 +489,13 @@ pub struct ProposedAction {
     /// Whether the action only highlights/annotates (permitted in `Guide` mode).
     #[serde(default)]
     pub is_annotation_only: bool,
+    /// Click-through HUD overlays must remain excluded from screen capture (`true` by default).
+    #[serde(default = "default_exclude_from_capture")]
+    pub exclude_from_capture: bool,
+}
+
+const fn default_exclude_from_capture() -> bool {
+    true
 }
 
 /// Top-level `aura-companion/v1` control-plane frame exchanged over WebRTC DataChannel or local IPC.
@@ -493,6 +510,7 @@ pub enum CompanionFrame {
         session_key: String,
         granted_scopes: Vec<CapabilityScope>,
         safety_mode: ControlSafetyMode,
+        baseline_context_tokens: u32,
     },
     /// Handshake rejected.
     AuthRejected { reason: String },

@@ -7,11 +7,11 @@
 use std::collections::HashSet;
 
 use rfa_protocol::companion::{
-    ActorOrigin, CapabilityScope, CompanionAuthRequest, ConfirmMethod, ControlSafetyMode,
-    DEFAULT_DOUBLE_ESC_WINDOW_MS, DEFAULT_PHYSICAL_DEBOUNCE_MS, DEFAULT_PHYSICAL_POINTER_DELTA_PX,
-    DeliverMode, DesktopContextSnapshot, EnvelopeFence, HumanConfirmProof, PrivacyFilter,
-    ProposedAction, RfChat, RfChatKind, RfMessagePayload, RfSender, RiskLevel,
-    format_sanitized_context_block, is_valid_prx_session_key,
+    ActorOrigin, COMPANION_BASELINE_CONTEXT_TOKENS, CapabilityScope, CompanionAuthRequest,
+    ConfirmMethod, ControlSafetyMode, DEFAULT_DOUBLE_ESC_WINDOW_MS, DEFAULT_PHYSICAL_DEBOUNCE_MS,
+    DEFAULT_PHYSICAL_POINTER_DELTA_PX, DeliverMode, DesktopContextSnapshot, EnvelopeFence,
+    HumanConfirmProof, PrivacyFilter, ProposedAction, RfChat, RfChatKind, RfMessagePayload,
+    RfSender, RiskLevel, format_sanitized_context_block, is_valid_prx_session_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -153,6 +153,10 @@ pub enum CompanionRejection {
     UnknownApproval(String),
     #[error("non-monotonic frame_rev: received {received}, latest is {latest}")]
     NonMonotonicFrameRev { received: u64, latest: u64 },
+    #[error("baseline_context_tokens {actual} is below the required 1M minimum ({minimum})")]
+    BaselineContextBelowMinimum { actual: u32, minimum: u32 },
+    #[error("HUD annotation must keep exclude_from_capture=true")]
+    OverlayCaptureExclusionRequired,
 }
 
 /// Pending action awaiting human confirmation.
@@ -365,12 +369,18 @@ impl CompanionSession {
                 state: self.state.clone(),
             });
         }
+        if req.baseline_context_tokens < COMPANION_BASELINE_CONTEXT_TOKENS {
+            return Err(CompanionRejection::BaselineContextBelowMinimum {
+                actual: req.baseline_context_tokens,
+                minimum: COMPANION_BASELINE_CONTEXT_TOKENS,
+            });
+        }
         self.state = CompanionState::Handshaking;
         Ok(vec![CompanionEffect::AuditLog {
             code: "companion.handshake_started".into(),
             detail: format!(
-                "device={} client={:?} transport={:?}",
-                req.device_id, req.client_kind, req.transport
+                "device={} client={:?} transport={:?} baseline_context_tokens={}",
+                req.device_id, req.client_kind, req.transport, req.baseline_context_tokens
             ),
         }])
     }
@@ -632,6 +642,9 @@ impl CompanionSession {
             }
             ControlSafetyMode::Guide | ControlSafetyMode::Background | ControlSafetyMode::Drive => {
             }
+        }
+        if action.is_annotation_only && !action.exclude_from_capture {
+            return Err(CompanionRejection::OverlayCaptureExclusionRequired);
         }
 
         // Staleness envelope & privacy boundary validation.
@@ -1051,6 +1064,7 @@ mod tests {
             transport: TransportChannel::WebRtc,
             session_token: "tok-ephemeral".into(),
             requested_scopes: scopes.clone(),
+            baseline_context_tokens: COMPANION_BASELINE_CONTEXT_TOKENS,
         }))
         .unwrap();
         s.handle(CompanionInput::CompleteAuth {
@@ -1184,6 +1198,7 @@ mod tests {
                         max_staleness_ms: 1_000,
                     },
                     is_annotation_only: false,
+                    exclude_from_capture: true,
                 },
                 confirm_nonce: "nonce-123".into(),
                 now_ms: 5_100,
@@ -1283,6 +1298,7 @@ mod tests {
                     max_staleness_ms: 500,
                 },
                 is_annotation_only: false,
+                exclude_from_capture: true,
             },
             confirm_nonce: "n1".into(),
             now_ms: 1_050,
@@ -1309,6 +1325,7 @@ mod tests {
                     max_staleness_ms: 250,
                 },
                 is_annotation_only: false,
+                exclude_from_capture: true,
             },
             confirm_nonce: "n2".into(),
             now_ms: 2_500,
@@ -1410,6 +1427,7 @@ mod tests {
                     max_staleness_ms: 500,
                 },
                 is_annotation_only: false,
+                exclude_from_capture: true,
             },
             confirm_nonce: "gn1".into(),
             now_ms: 1_100,
@@ -1428,6 +1446,7 @@ mod tests {
                         max_staleness_ms: 500,
                     },
                     is_annotation_only: true,
+                    exclude_from_capture: true,
                 },
                 confirm_nonce: "gn2".into(),
                 now_ms: 1_100,
@@ -1467,6 +1486,7 @@ mod tests {
                         max_staleness_ms: 2_000,
                     },
                     is_annotation_only: false,
+                    exclude_from_capture: true,
                 },
                 confirm_nonce: "nonce-ok".into(),
                 now_ms: 10_100,
@@ -1540,6 +1560,7 @@ mod tests {
                     max_staleness_ms: 2_000,
                 },
                 is_annotation_only: false,
+                exclude_from_capture: true,
             },
             confirm_nonce: "nonce-2".into(),
             now_ms: 10_400,
@@ -1617,11 +1638,64 @@ mod tests {
                         max_staleness_ms: 500,
                     },
                     is_annotation_only: false,
+                    exclude_from_capture: true,
                 },
                 confirm_nonce: "dn1".into(),
                 now_ms: 360,
             }),
             Err(CompanionRejection::DryRunBlocked)
+        );
+
+        // Enforce 1M baseline_context_tokens floor at handshake.
+        let mut short_ctx = CompanionSession::new(CompanionPolicy::default());
+        assert_eq!(
+            short_ctx.handle(CompanionInput::BeginHandshake(CompanionAuthRequest {
+                protocol_version: COMPANION_PROTOCOL_VERSION.into(),
+                device_id: "ios-phone-2".into(),
+                client_kind: ClientKind::Ios,
+                transport: TransportChannel::WebRtc,
+                session_token: "tok".into(),
+                requested_scopes: vec![CapabilityScope::Voice],
+                baseline_context_tokens: 32_768,
+            })),
+            Err(CompanionRejection::BaselineContextBelowMinimum {
+                actual: 32_768,
+                minimum: COMPANION_BASELINE_CONTEXT_TOKENS,
+            })
+        );
+
+        // HUD annotations must keep exclude_from_capture=true.
+        let mut guide = authed_session(
+            ControlSafetyMode::Guide,
+            vec![
+                CapabilityScope::DesktopContext,
+                CapabilityScope::SkydiveObserve,
+            ],
+        );
+        guide
+            .handle(CompanionInput::DesktopTick {
+                snapshot: snap(1, "com.apple.Safari", false),
+                now_ms: 100,
+            })
+            .unwrap();
+        assert_eq!(
+            guide.handle(CompanionInput::ProposeAction {
+                action: ProposedAction {
+                    approval_id: "hud-bad".into(),
+                    action_line: "highlight 0 0 10 10".into(),
+                    risk_level: RiskLevel::Low,
+                    origin: ActorOrigin::Model,
+                    fence: EnvelopeFence {
+                        expected_frame_rev: 1,
+                        max_staleness_ms: 500,
+                    },
+                    is_annotation_only: true,
+                    exclude_from_capture: false,
+                },
+                confirm_nonce: "hn1".into(),
+                now_ms: 120,
+            }),
+            Err(CompanionRejection::OverlayCaptureExclusionRequired)
         );
     }
 }

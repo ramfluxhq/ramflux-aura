@@ -18,7 +18,7 @@ Responsibilities are split across two layers:
 
 ## Session Naming and Authentication
 
-1. Clients begin with `AuthRequest` carrying `protocol_version: "aura-companion/v1"`, `device_id`, `client_kind` (`ios`, `android`, `desktop`), `transport` (`web_rtc`, `loopback_tcp`, `lan_direct`), an ephemeral `session_token`, and least-privilege `requested_scopes`.
+1. Clients begin with `AuthRequest` carrying `protocol_version: "aura-companion/v1"`, `device_id`, `client_kind` (`ios`, `android`, `desktop`), `transport` (`web_rtc`, `loopback_tcp`, `lan_direct`), an ephemeral `session_token`, least-privilege `requested_scopes`, and `baseline_context_tokens` (enforced `>= 1_048_576`).
 2. Accepted mobile sessions receive a PRX-compatible `session_key` formatted as `aura_mobile_{device_id}_{conv_id}`, sanitized to `[A-Za-z0-9_-]{8,128}` and never starting with `console-`.
 3. Capability scopes are explicit and enforced on every transition:
    - `voice`: realtime speech turns.
