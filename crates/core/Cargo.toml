@@ -1,0 +1,25 @@
+[package]
+name = "rfa-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rfa-protocol = { workspace = true }
+rfa-session = { workspace = true }
+rfa-config = { workspace = true }
+rfa-observe = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+parking_lot = { workspace = true }
+
+[dev-dependencies]
+rfa-protocol = { workspace = true, features = ["test-double"] }
+
+[lints]
+workspace = true

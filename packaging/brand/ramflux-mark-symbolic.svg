@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (c) 2026 Sylvode LLC -->
+<!-- Single-colour Ramflux mark for the freedesktop symbolic icon convention:
+     no background; dot, wave, and open ring share one #bebebe colour that
+     toolkits such as GTK recolour. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <circle cx="2.87" cy="11.45" r="1.67" fill="#bebebe"/>
+  <path d="M 4.67 9.10 C 5.60 5.52, 8.39 4.76, 8.58 7.55 C 8.77 10.35, 10.45 11.19, 11.65 7.66" fill="none" stroke="#bebebe" stroke-width="1.46" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="12.84" cy="4.84" r="1.48" fill="none" stroke="#bebebe" stroke-width="1.13"/>
+</svg>

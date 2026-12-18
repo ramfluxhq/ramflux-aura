@@ -1,0 +1,19 @@
+[package]
+name = "rfa-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rfa-core = { workspace = true }
+rfa-session = { workspace = true }
+rfa-audio = { workspace = true }
+rfa-protocol = { workspace = true, features = ["test-double"] }
+uuid = { workspace = true }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

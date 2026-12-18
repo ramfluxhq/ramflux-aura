@@ -1,0 +1,30 @@
+[package]
+name = "rfa-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rfa-media = { workspace = true }
+rfa-ports = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true }
+uuid = { workspace = true }
+cpal = { workspace = true }
+parking_lot = { workspace = true }
+rubato = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+rfa-ports = { workspace = true, features = ["fakes"] }
+
+[lints]
+workspace = true

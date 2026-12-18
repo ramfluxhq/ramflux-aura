@@ -1,0 +1,17 @@
+[package]
+name = "rfa-i18n"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Internationalization support for Ramflux Aura"
+
+[dependencies]
+parking_lot = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

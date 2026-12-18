@@ -1,0 +1,22 @@
+[package]
+name = "rfa-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+[features]
+# `mock::MockGateway`, an in-memory transport for tests. Off by default: the application never
+# constructs it.
+test-double = []
+
+[lints]
+workspace = true

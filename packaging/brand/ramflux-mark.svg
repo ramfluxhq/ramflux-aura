@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (c) 2026 Sylvode LLC -->
+<!-- Ramflux brand mark on a 1024 grid: an 824 px warm-white paper tile inset
+     100 px (the macOS icon template) with a subtle edge stroke for clarity on
+     light and dark wallpapers. scripts/generate-icons.sh crops the viewBox for
+     Linux and Windows icons. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect x="102" y="102" width="820" height="820" rx="180" fill="#fefefe" stroke="#e7e4de" stroke-width="4"/>
+  <circle cx="293.36" cy="658.96" r="71.36" fill="#ad533d"/>
+  <path d="M 369.89 558.71 C 409.59 406.05, 528.50 373.90, 536.64 493.00 C 544.77 612.11, 616.44 648.24, 667.85 497.37" fill="none" stroke="#161615" stroke-width="52.61" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="718.51" cy="377.15" r="63.09" fill="none" stroke="#161615" stroke-width="40.78"/>
+</svg>

@@ -1,0 +1,27 @@
+[package]
+name = "rfa-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+rfa-core = { workspace = true }
+rfa-session = { workspace = true }
+# The mobile skeleton still has no transport of its own: it runs on the in-memory double (see crates/ffi).
+rfa-protocol = { workspace = true, features = ["test-double"] }
+rfa-config = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+[lints]
+workspace = true

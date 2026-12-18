@@ -1,0 +1,4 @@
+"CFBundleName" = "Ramflux Aura";
+"CFBundleDisplayName" = "Ramflux Aura";
+"NSMicrophoneUsageDescription" = "Ramflux Aura uses the microphone to hear your speech for recognition and translation.";
+"NSAudioCaptureUsageDescription" = "Ramflux Aura captures the audio of the call application you select to hear the other party, only while you have started translation.";

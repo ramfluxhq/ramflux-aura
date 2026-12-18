@@ -1,0 +1,44 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+*.swp
+*.swo
+*~
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Build artifacts
+*.dylib
+*.so
+*.dll
+
+# iOS
+apps/ios/build/
+apps/ios/*.xcworkspace/xcuserdata/
+apps/ios/*.xcodeproj/xcuserdata/
+apps/ios/Pods/
+
+# Android
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
+
+# Planning material is kept outside the repository
+docs/audit/
+docs/plans/
+docs/guides/
+docs/architecture/
+
+# egui_kittest snapshot diffs
+**/tests/snapshots/**/*.diff.png
+**/tests/snapshots/**/*.new.png
+
+# Packaging output
+/dist/
+/driver/macos/build/
+/tools/macos/build/

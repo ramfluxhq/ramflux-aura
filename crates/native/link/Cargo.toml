@@ -1,0 +1,23 @@
+[package]
+name = "rfa-native-link"
+description = "Link spike for the native runtimes: loads qwentts.cpp and transcribe.cpp in one process (CT-9)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rfa-qwentts-sys = { workspace = true, optional = true }
+rfa-transcribe-sys = { workspace = true, optional = true }
+
+[features]
+# Each feature builds the vendored runtime (CMake, C++) and links it as a dynamic library.
+# `cargo test -p rfa-native-link --features qwentts,transcribe` runs the symbol and load checks;
+# add `-- --ignored` for the tests that need the model files and the GPU (see README.md).
+qwentts = ["dep:rfa-qwentts-sys", "rfa-qwentts-sys/qwentts"]
+transcribe = ["dep:rfa-transcribe-sys", "rfa-transcribe-sys/transcribe"]
+
+[lints]
+workspace = true

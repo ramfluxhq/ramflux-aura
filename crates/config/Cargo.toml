@@ -1,0 +1,24 @@
+[package]
+name = "rfa-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Only changes the default of `call.translation_engine` for new configurations (system translation
+# on macOS when the bridge is built in). Enabled by the application's `apple-translation` feature.
+apple-translation = []
+
+[dependencies]
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+directories = { workspace = true }
+url = { workspace = true }
+
+[lints]
+workspace = true
