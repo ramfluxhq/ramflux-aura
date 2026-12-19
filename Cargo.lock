@@ -4093,6 +4093,7 @@ dependencies = [
  "rfa-audio",
  "rfa-media",
  "rfa-ports",
+ "rfa-protocol",
  "rfa-qwentts-sys",
  "rfa-session",
  "rfa-transcribe-sys",

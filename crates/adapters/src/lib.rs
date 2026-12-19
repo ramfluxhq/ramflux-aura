@@ -18,6 +18,7 @@ pub mod dialogue;
 pub mod echo_translator;
 pub mod mt;
 pub mod openai_translator;
+pub mod skydive_mcp;
 pub mod tone_synth;
 #[cfg(feature = "transcribe")]
 pub mod transcribe;
@@ -30,6 +31,11 @@ pub use chat_http::tv_tcp::{
 };
 pub use echo_translator::EchoTranslator;
 pub use openai_translator::OpenAiTranslator;
+pub use skydive_mcp::{
+    DesktopActRequest, DesktopActResponse, DesktopObserveResponse, OverlayAnnotateResponse,
+    PrxSkydiveMcpClient, SessionStatusResponse, SessionStopReceipt, SessionStopResponse,
+    SkydiveMcpError,
+};
 pub use tone_synth::SineToneSynthesizer;
 
 // Re-export the trait surface so downstream code needs one import.

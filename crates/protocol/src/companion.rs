@@ -178,6 +178,89 @@ pub enum RiskLevel {
     Destructive,
 }
 
+/// PRX-Skydive `desktop_act` risk class (`read_only` / `benign_interact` / `destructive`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrxRiskClass {
+    ReadOnly,
+    BenignInteract,
+    Destructive,
+}
+
+impl RiskLevel {
+    /// Map Aura's three-tier [`RiskLevel`] onto PRX-Skydive's `desktop_act` `risk_class`.
+    pub const fn to_prx_risk_class(self) -> PrxRiskClass {
+        match self {
+            Self::Low => PrxRiskClass::ReadOnly,
+            Self::Elevated => PrxRiskClass::BenignInteract,
+            Self::Destructive => PrxRiskClass::Destructive,
+        }
+    }
+}
+
+/// Bounding box for an accessibility element (`prx skydive mcp` `desktop_observe` wire format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AxBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Single accessibility node matching `prx skydive mcp`'s `AxElementNode` wire schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AxElementNode {
+    pub element_id: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<AxBounds>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub secure_input: bool,
+}
+
+/// Accessibility tree snapshot matching `prx skydive mcp` `desktop_observe` (`#[serde(deny_unknown_fields)]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AxTreeSnapshot {
+    pub frame_rev: u64,
+    pub app_bundle_id: String,
+    pub app_name: String,
+    pub window_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_element_id: Option<String>,
+    #[serde(default)]
+    pub elements: Vec<AxElementNode>,
+    pub captured_at_us: u64,
+}
+
+/// Click-through HUD overlay annotation matching `prx skydive mcp` `overlay_annotate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayAnnotation {
+    pub annotation_id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub label: String,
+    pub style: String,
+    pub ttl_ms: u64,
+}
+
 /// PRX Gateway delivery mode (`deliver` field in `RfMessage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -298,6 +381,59 @@ impl PrivacyFilter {
             };
         }
         snapshot.clone()
+    }
+
+    /// Sanitize an [`AxTreeSnapshot`] at the Aura ingress before forwarding to `prx skydive mcp`:
+    /// strips excluded apps completely and redacts any `AXSecureTextField` / `secure_input` node.
+    pub fn sanitize_ax_tree(&self, snapshot: &AxTreeSnapshot) -> AxTreeSnapshot {
+        if self.is_excluded_app(&snapshot.app_bundle_id) {
+            return AxTreeSnapshot {
+                frame_rev: snapshot.frame_rev,
+                app_bundle_id: "[REDACTED_APP]".into(),
+                app_name: "[REDACTED_APP]".into(),
+                window_title: String::new(),
+                focused_element_id: None,
+                elements: Vec::new(),
+                captured_at_us: snapshot.captured_at_us,
+            };
+        }
+        let elements = snapshot
+            .elements
+            .iter()
+            .map(|el| {
+                let is_secure = el.secure_input
+                    || el.role.eq_ignore_ascii_case("AXSecureTextField")
+                    || el
+                        .subrole
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("AXSecureTextField"));
+                if is_secure {
+                    AxElementNode {
+                        element_id: el.element_id.clone(),
+                        role: el.role.clone(),
+                        subrole: el.subrole.clone(),
+                        title: None,
+                        label: None,
+                        value_preview: Some("[REDACTED_SECURE_INPUT]".into()),
+                        bounds: el.bounds,
+                        enabled: el.enabled,
+                        focused: el.focused,
+                        secure_input: true,
+                    }
+                } else {
+                    el.clone()
+                }
+            })
+            .collect();
+        AxTreeSnapshot {
+            frame_rev: snapshot.frame_rev,
+            app_bundle_id: snapshot.app_bundle_id.clone(),
+            app_name: snapshot.app_name.clone(),
+            window_title: snapshot.window_title.clone(),
+            focused_element_id: snapshot.focused_element_id.clone(),
+            elements,
+            captured_at_us: snapshot.captured_at_us,
+        }
     }
 }
 
@@ -724,5 +860,82 @@ mod tests {
         assert!(req_raw.contains("\"approval_id\":\"appr-7\""));
         let req_back: CompanionFrame = serde_json::from_str(&req_raw).unwrap();
         assert_eq!(req_back, req);
+    }
+
+    #[test]
+    fn ax_tree_snapshot_and_overlay_annotation_match_prx_skydive_mcp_schema() {
+        let filter = PrivacyFilter::default();
+        let tree = AxTreeSnapshot {
+            frame_rev: 3,
+            app_bundle_id: "com.apple.Safari".into(),
+            app_name: "Safari".into(),
+            window_title: "Deploy".into(),
+            focused_element_id: Some("btn-1".into()),
+            elements: vec![
+                AxElementNode {
+                    element_id: "btn-1".into(),
+                    role: "AXButton".into(),
+                    subrole: None,
+                    title: Some("Confirm".into()),
+                    label: Some("Confirm Deploy".into()),
+                    value_preview: None,
+                    bounds: Some(AxBounds {
+                        x: 100,
+                        y: 200,
+                        width: 120,
+                        height: 36,
+                    }),
+                    enabled: true,
+                    focused: true,
+                    secure_input: false,
+                },
+                AxElementNode {
+                    element_id: "pw-1".into(),
+                    role: "AXSecureTextField".into(),
+                    subrole: Some("AXSecureTextField".into()),
+                    title: Some("Password".into()),
+                    label: Some("Admin".into()),
+                    value_preview: Some("hunter2".into()),
+                    bounds: Some(AxBounds {
+                        x: 100,
+                        y: 250,
+                        width: 200,
+                        height: 30,
+                    }),
+                    enabled: true,
+                    focused: false,
+                    secure_input: true,
+                },
+            ],
+            captured_at_us: 1_234_567,
+        };
+        let sanitized = filter.sanitize_ax_tree(&tree);
+        assert_eq!(
+            sanitized.elements[1].value_preview.as_deref(),
+            Some("[REDACTED_SECURE_INPUT]")
+        );
+        assert!(sanitized.elements[1].title.is_none());
+        let raw = serde_json::to_string(&sanitized).unwrap();
+        assert!(!raw.contains("hunter2"));
+        let decoded: AxTreeSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, sanitized);
+
+        let ann = OverlayAnnotation {
+            annotation_id: "ov-1".into(),
+            x: 10,
+            y: 20,
+            width: 80,
+            height: 30,
+            label: "Confirm".into(),
+            style: "highlight".into(),
+            ttl_ms: 1_500,
+        };
+        let ann_raw = serde_json::to_string(&ann).unwrap();
+        let ann_back: OverlayAnnotation = serde_json::from_str(&ann_raw).unwrap();
+        assert_eq!(ann_back, ann);
+        assert_eq!(
+            RiskLevel::Destructive.to_prx_risk_class(),
+            PrxRiskClass::Destructive
+        );
     }
 }

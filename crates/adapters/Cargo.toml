@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rfa-protocol = { workspace = true }
 rfa-session = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
