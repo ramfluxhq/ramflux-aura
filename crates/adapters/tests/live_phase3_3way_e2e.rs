@@ -246,6 +246,22 @@ async fn live_phase3_three_way_real_binary_smoke() {
             .contains(raw_secret)
     );
 
+    // Also verify PRX defense-in-depth rejects privacy-excluded apps (e.g. 1Password).
+    let excluded_tree = AxTreeSnapshot {
+        frame_rev: 1,
+        app_bundle_id: "com.1password.1password".into(),
+        app_name: "1Password".into(),
+        window_title: "Vault".into(),
+        focused_element_id: None,
+        elements: Vec::new(),
+        captured_at_us: 999_000,
+    };
+    let excluded_res = mcp.desktop_observe(&excluded_tree, None, Some(999_000));
+    assert!(
+        matches!(excluded_res, Err(SkydiveMcpError::ToolRejected(ref msg)) if msg.contains("privacy")),
+        "expected privacy exclusion rejection for 1Password, got {excluded_res:?}"
+    );
+
     // Also verify PRX defense-in-depth redacts raw secure fields even if sent unredacted.
     let obs = mcp
         .desktop_observe(&raw_tree, Some("confirm deployment"), Some(1_000_000))

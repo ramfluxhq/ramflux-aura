@@ -9,7 +9,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use rfa_protocol::companion::{AxTreeSnapshot, ControlSafetyMode, OverlayAnnotation, PrxRiskClass};
+use rfa_protocol::companion::{
+    AxTreeSnapshot, COMPANION_BASELINE_CONTEXT_TOKENS, COMPANION_PROTOCOL_VERSION,
+    ControlSafetyMode, OverlayAnnotation, PrxRiskClass,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -51,6 +54,8 @@ pub struct DesktopActRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionStatusResponse {
     pub schema: String,
+    #[serde(default)]
+    pub baseline_context_tokens: Option<u64>,
     pub state: String,
     pub mode: String,
     pub current_frame_rev: u64,
@@ -179,13 +184,30 @@ impl<R: BufRead, W: Write> PrxSkydiveMcpClient<R, W> {
         }
     }
 
-    /// Perform the MCP `initialize` handshake and return the `result` object.
+    /// Perform the MCP `initialize` handshake advertising the 1M context baseline and return the
+    /// `result` object.
     pub fn initialize(&mut self) -> Result<Value, SkydiveMcpError> {
+        self.initialize_with_baseline(COMPANION_BASELINE_CONTEXT_TOKENS)
+    }
+
+    /// Perform the MCP `initialize` handshake with an explicit `baseline_context_tokens` value
+    /// (useful for negative-control testing of the 1M minimum floor).
+    pub fn initialize_with_baseline(
+        &mut self,
+        baseline_context_tokens: u32,
+    ) -> Result<Value, SkydiveMcpError> {
         self.rpc_call(
             "initialize",
             json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": {},
+                "baseline_context_tokens": baseline_context_tokens,
+                "capabilities": {
+                    "experimental": {
+                        COMPANION_PROTOCOL_VERSION: {
+                            "baseline_context_tokens": baseline_context_tokens,
+                        }
+                    }
+                },
                 "clientInfo": {
                     "name": "ramflux-aura",
                     "version": env!("CARGO_PKG_VERSION"),
@@ -380,5 +402,32 @@ mod tests {
         assert_eq!(cli_mode_arg(ControlSafetyMode::Guide), "guide");
         assert_eq!(cli_mode_arg(ControlSafetyMode::Background), "background");
         assert_eq!(cli_mode_arg(ControlSafetyMode::Drive), "drive");
+    }
+
+    #[test]
+    fn initialize_advertises_1m_baseline_and_maps_rpc_errors() {
+        let scripted = concat!(
+            "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"experimental\":{\"aura-companion/v1\":{\"baseline_context_tokens\":1048576}}},\"serverInfo\":{\"name\":\"prx-skydive-mcp\"}}}\n",
+            "{\"id\":2,\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"baseline_context_tokens=32768 is below required 1M baseline (1048576)\"}}\n"
+        );
+        let mut sink = Vec::new();
+        let mut client =
+            PrxSkydiveMcpClient::from_streams(Cursor::new(scripted.as_bytes()), &mut sink);
+
+        let init = client.initialize().unwrap();
+        assert_eq!(
+            init.pointer("/capabilities/experimental/aura-companion~1v1/baseline_context_tokens")
+                .and_then(Value::as_u64),
+            Some(u64::from(COMPANION_BASELINE_CONTEXT_TOKENS))
+        );
+        let err = client.initialize_with_baseline(32_768).unwrap_err();
+        assert!(matches!(
+            err,
+            SkydiveMcpError::RpcError { code: -32602, .. }
+        ));
+        drop(client);
+        let sent = String::from_utf8(sink).unwrap();
+        assert!(sent.contains("\"baseline_context_tokens\":1048576"));
+        assert!(sent.contains("\"aura-companion/v1\""));
     }
 }
