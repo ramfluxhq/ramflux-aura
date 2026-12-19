@@ -84,8 +84,10 @@ jobs:
         include:
           - os: macos-latest
             args: --workspace
+            test_flags: ""
           - os: ubuntu-latest
             args: --workspace --exclude rfa-desktop
+            test_flags: "-- --test-threads=1"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -99,7 +101,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libgtk-3-dev libxdo-dev
 
       - name: Run tests
-        run: cargo test ${{ matrix.args }}
+        run: cargo test ${{ matrix.args }} ${{ matrix.test_flags }}
 
   build:
     name: Build Desktop & FFI (macos-latest)
