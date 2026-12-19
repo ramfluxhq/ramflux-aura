@@ -135,11 +135,28 @@ pub struct PrxSkydiveMcpClient<R = BufReader<ChildStdout>, W = ChildStdin> {
 }
 
 impl PrxSkydiveMcpClient<BufReader<ChildStdout>, ChildStdin> {
-    /// Spawn `prx skydive mcp --mode <mode>` and complete the MCP `initialize` handshake.
+    /// Spawn `prx skydive mcp --mode <mode>` and complete the MCP `initialize` handshake with the
+    /// required 1M context baseline.
     pub fn spawn(
         prx_binary: impl AsRef<Path>,
         mode: ControlSafetyMode,
         telemetry_path: Option<&Path>,
+    ) -> Result<Self, SkydiveMcpError> {
+        Self::spawn_with_baseline(
+            prx_binary,
+            mode,
+            telemetry_path,
+            COMPANION_BASELINE_CONTEXT_TOKENS,
+        )
+    }
+
+    /// Spawn `prx skydive mcp --mode <mode>` and run `initialize` with an explicit
+    /// `baseline_context_tokens` value (for negative-control testing of the 1M baseline gate).
+    pub fn spawn_with_baseline(
+        prx_binary: impl AsRef<Path>,
+        mode: ControlSafetyMode,
+        telemetry_path: Option<&Path>,
+        baseline_context_tokens: u32,
     ) -> Result<Self, SkydiveMcpError> {
         let mut cmd = Command::new(prx_binary.as_ref());
         cmd.args(["skydive", "mcp", "--mode", cli_mode_arg(mode)]);
@@ -168,7 +185,7 @@ impl PrxSkydiveMcpClient<BufReader<ChildStdout>, ChildStdin> {
             child: Some(child),
             next_id: 0,
         };
-        let _ = client.initialize()?;
+        let _ = client.initialize_with_baseline(baseline_context_tokens)?;
         Ok(client)
     }
 }

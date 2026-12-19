@@ -144,8 +144,18 @@ async fn live_phase3_three_way_real_binary_smoke() {
     .expect("auth completed");
 
     // -----------------------------------------------------------------------
-    // 2. Spawn real `prx skydive mcp --mode drive` & verify 6 MCP tools
+    // 2. Spawn real `prx skydive mcp --mode drive`, verify 1M negative control & 6 MCP tools
     // -----------------------------------------------------------------------
+    let below_1m =
+        PrxSkydiveMcpClient::spawn_with_baseline(&prx_bin, ControlSafetyMode::Drive, None, 32_768);
+    assert!(
+        matches!(
+            below_1m,
+            Err(SkydiveMcpError::RpcError { code: -32602, .. })
+        ),
+        "expected PRX MCP initialize to reject baseline_context_tokens=32768 with -32602"
+    );
+
     let mut mcp = PrxSkydiveMcpClient::spawn(&prx_bin, ControlSafetyMode::Drive, None)
         .expect("spawn prx mcp");
     let tools = mcp.list_tools().expect("tools/list");
@@ -164,6 +174,10 @@ async fn live_phase3_three_way_real_binary_smoke() {
     }
     let init_status = mcp.session_status().expect("session_status");
     assert_eq!(init_status.schema, COMPANION_PROTOCOL_VERSION);
+    assert_eq!(
+        init_status.baseline_context_tokens,
+        Some(u64::from(COMPANION_BASELINE_CONTEXT_TOKENS))
+    );
     assert_eq!(init_status.mode, "drive");
 
     // -----------------------------------------------------------------------
