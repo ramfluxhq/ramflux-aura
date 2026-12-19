@@ -2,9 +2,17 @@ name: CI
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, next]
   pull_request:
-    branches: [main]
+    branches: [main, next]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,12 +24,12 @@ jobs:
   # only (Core Audio process tap, virtual microphone driver). The full workspace
   # is therefore checked and tested on macOS; Linux keeps a compile, lint and
   # test run of the platform-neutral crates (everything except `rfa-desktop`).
-  # To restore Linux and Windows for the whole workspace, `apps/desktop` needs
-  # Linux and Windows implementations (or `cfg` gating) of `call_kit`, the
-  # call harness and dev binaries, tray and routing recovery, and the audio
-  # crate's rustdoc must stop linking to macOS-only modules.
+  #
+  # Consolidating macOS work into three sequential stages (check+docs -> test ->
+  # build) keeps peak macOS arm64 runner concurrency at 1 per workflow run,
+  # avoiding GitHub Actions hosted macOS runner acquisition timeouts.
   check:
-    name: Check (macos-latest)
+    name: Check & Docs (macos-latest)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +48,11 @@ jobs:
 
       - name: Check compilation
         run: cargo check --workspace
+
+      - name: Build docs
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   check-linux:
     name: Check portable crates (ubuntu-latest)
@@ -88,39 +101,21 @@ jobs:
       - name: Run tests
         run: cargo test ${{ matrix.args }}
 
-  build-desktop:
-    name: Build Desktop (macos-latest)
+  build:
+    name: Build Desktop & FFI (macos-latest)
     needs: test
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          targets: aarch64-apple-darwin
+          targets: aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
 
-      - name: Build release
+      - name: Build Desktop release
         run: cargo build -p rfa-desktop --release
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: desktop-macos-latest
-          path: target/release/rfa-desktop
-          if-no-files-found: warn
-
-  build-ffi:
-    name: Build FFI Library
-    needs: test
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          targets: aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
 
       - name: Build FFI (macOS host - staticlib)
         run: cargo build -p rfa-ffi --release
@@ -133,25 +128,22 @@ jobs:
         run: cargo build -p rfa-ffi --target aarch64-apple-ios --release
         continue-on-error: true
 
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-latest
+          path: target/release/rfa-desktop
+          if-no-files-found: warn
+
   dependency-audit:
     name: Dependency Audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
         continue-on-error: true
-
-  docs:
-    name: Documentation
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build docs
-        run: cargo doc --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: "-D warnings"

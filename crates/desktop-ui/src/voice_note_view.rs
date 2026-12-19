@@ -1,5 +1,5 @@
 //! View model of the Voice Message Translator window: plain data published by the desktop worker
-//! and drawn by [`crate::voice_note_window_view`].
+//! and drawn by the `voice_note_window_view` module.
 
 /// Delivery mode for a synthesized voice message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
