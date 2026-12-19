@@ -118,7 +118,7 @@ You can export a diagnostics bundle from the debug page for troubleshooting. The
 
 ### App won't start
 
-1. Verify you meet the system requirements (Rust 1.85+, platform audio libraries).
+1. Verify you meet the system requirements (Rust 1.100.1, platform audio libraries).
 2. Try deleting the configuration directory to reset to defaults:
    - **macOS:** `~/Library/Application Support/org.ramflux.aura/`
    - **Linux:** `~/.config/prx/ramflux-aura/`

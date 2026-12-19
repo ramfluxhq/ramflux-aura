@@ -6,7 +6,7 @@ This guide covers building and installing Ramflux Aura on all supported platform
 
 ### Prerequisites
 
-- **Rust toolchain** 1.85 or newer (stable channel)
+- **Rust toolchain** 1.100.1 (stable channel, pinned in `rust-toolchain.toml`)
 - **Cargo** (included with Rust)
 
 Install Rust via [rustup](https://rustup.rs/):
@@ -19,7 +19,7 @@ rustup update stable
 Verify your version:
 
 ```bash
-rustc --version  # must be >= 1.85
+rustc --version  # pinned to 1.100.1
 ```
 
 ### macOS

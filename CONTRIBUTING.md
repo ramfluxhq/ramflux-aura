@@ -4,7 +4,7 @@ Thank you for your interest in contributing!
 
 ## Prerequisites
 
-- Rust stable 1.85+ (edition 2024)
+- Rust stable 1.100.1 (edition 2024)
 - macOS / Linux / Windows
 - For iOS: Xcode 15+, `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`
 - For Android: NDK r25+, `cargo install cargo-ndk`

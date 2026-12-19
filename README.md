@@ -3,7 +3,7 @@
 <!-- Badges -->
 [![CI](https://github.com/ramfluxhq/ramflux-aura/actions/workflows/ci.yml/badge.svg)](https://github.com/ramfluxhq/ramflux-aura/actions)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust 1.100.1](https://img.shields.io/badge/rust-1.100.1-orange.svg)](https://www.rust-lang.org/)
 
 An open-source, cross-platform, real-time ambient desktop interaction and voice AI companion for the Ramflux ecosystem.
 
@@ -79,6 +79,7 @@ ramflux-aura/
 | [User Guide](docs/user-guide.md) | Features, settings, keyboard shortcuts, troubleshooting |
 | [Architecture Overview](docs/architecture.md) | System design, crate map, data flow, threading model |
 | [Protocol Specification](docs/protocol.md) | Commands, events, error codes, transport details |
+| [Companion Protocol](docs/companion-protocol.md) | `aura-companion/v1` mobile-to-desktop passthrough and safety gates |
 | [CHANGELOG](CHANGELOG.md) | Release history and changes |
 | [CONTRIBUTING](CONTRIBUTING.md) | How to contribute |
 
@@ -107,7 +108,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Engineering Standards
 
-- Rust 2024 Edition (1.85+)
+- Rust 2024 Edition (1.100.1)
 - Zero `unwrap()` / `expect()` / `todo!()` / `unimplemented!()` in production code
 - Explicit error handling with `thiserror`
 - Audio thread and UI thread strictly isolated
