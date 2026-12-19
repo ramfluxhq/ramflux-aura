@@ -378,16 +378,17 @@ fn pause_and_resume_drive_the_pipeline_and_the_passthrough_policy_is_announced()
     translating_both(&mut rig);
     rig.coord
         .handle(CallCommand::Pause(DirSet::one(Direction::Outgoing)));
-    let s = rig.until("the paused direction plays the original", |s| {
-        s.direction(Direction::Outgoing).hears == OutputSource::Original
-    });
-    assert!(matches!(
-        s.direction(Direction::Outgoing)
-            .pipeline
-            .as_ref()
-            .map(|p| p.state.clone()),
-        Some(DirectionState::Paused { .. })
-    ));
+    let s = rig.until(
+        "the paused direction plays the original and reports Paused",
+        |s| {
+            let out = s.direction(Direction::Outgoing);
+            out.hears == OutputSource::Original
+                && matches!(
+                    out.pipeline.as_ref().map(|p| &p.state),
+                    Some(DirectionState::Paused { .. })
+                )
+        },
+    );
     assert_eq!(
         s.direction(Direction::Incoming).hears,
         OutputSource::Translation,

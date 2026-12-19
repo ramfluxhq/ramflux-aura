@@ -182,6 +182,7 @@ fn the_utterance_line_names_the_new_figures_and_carries_no_spoken_text() {
         h.core.handle(Inbound::Recognition(end));
         let at = MonoTime::from_millis(1);
         h.command(Command::PlaybackStarted { clause: c, at });
+        tracing::callsite::rebuild_interest_cache();
         h.command(Command::PlaybackFinished { clause: c, at });
     });
     let line = utterance_line(&capture);

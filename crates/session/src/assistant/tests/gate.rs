@@ -71,9 +71,8 @@ fn the_gate_follows_the_reply_audio_and_a_cut() {
     });
     rig.handle().interrupt();
     rig.wait_for("cut", |e| *e == AssistantEvent::ReplyCut);
-    assert!(
-        rig.gate.flushed.load(Ordering::SeqCst) >= 1,
-        "the gate is told the output was flushed"
-    );
+    rig.wait_until("the gate is told the output was flushed", |r| {
+        r.gate.flushed.load(Ordering::SeqCst) >= 1
+    });
     rig.stop();
 }
