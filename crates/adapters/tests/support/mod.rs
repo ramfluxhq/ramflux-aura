@@ -184,7 +184,7 @@ fn serve(
     requests.lock().unwrap().push(recorded.clone());
     let script = handler(&recorded);
     let head = format!(
-        "HTTP/1.1 {} Scripted\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\n\r\n",
+        "HTTP/1.1 {} Scripted\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         script.status
     );
     if conn.write_all(head.as_bytes()).is_err() {
