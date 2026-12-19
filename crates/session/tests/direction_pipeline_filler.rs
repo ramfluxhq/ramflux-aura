@@ -295,7 +295,7 @@ fn english_tail(
     rig.wait_running();
     rig.feed(80);
     let snap = rig.wait_snapshot("the segment ended", |s| {
-        s.counters.filler_dropped >= 1 || s.clauses.len() >= 2
+        (s.counters.filler_dropped >= 1 && !s.clauses.is_empty()) || s.clauses.len() >= 2
     });
     assert!(rig.stop().clean);
     snap
