@@ -34,6 +34,12 @@ pub const DEFAULT_DOUBLE_ESC_WINDOW_MS: u64 = 400;
 /// Target upper bound (in milliseconds) for physical E-stop actuation latency.
 pub const TARGET_EMERGENCY_STOP_LATENCY_MS: u64 = 15;
 
+/// Strict Loop-1 pre-judgment latency target (in milliseconds) for realtime `StateTick` evaluation.
+pub const LOOP1_DECISION_TARGET_MS: f64 = 8.0;
+
+/// Maximum character budget for a compact semantic `StateTick.ax_delta` summary (~15-25 tokens).
+pub const COMPACT_AX_DELTA_MAX_CHARS: usize = 140;
+
 // ---------------------------------------------------------------------------
 // Session key helpers (PRX Gateway compatible: `[A-Za-z0-9_-]{8,128}`, never `console-`)
 // ---------------------------------------------------------------------------
@@ -247,6 +253,26 @@ pub struct AxTreeSnapshot {
     pub captured_at_us: u64,
 }
 
+/// Deterministic accessibility tree diff matching `prx skydive mcp`'s `AxTreeDelta` wire schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AxTreeDelta {
+    pub from_frame_rev: Option<u64>,
+    pub to_frame_rev: u64,
+    pub app_bundle_id: String,
+    pub window_title: String,
+    pub window_changed: bool,
+    pub focus_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_element_id: Option<String>,
+    #[serde(default)]
+    pub added: Vec<AxElementNode>,
+    #[serde(default)]
+    pub updated: Vec<AxElementNode>,
+    #[serde(default)]
+    pub removed_ids: Vec<String>,
+}
+
 /// Click-through HUD overlay annotation matching `prx skydive mcp` `overlay_annotate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -401,13 +427,7 @@ impl PrivacyFilter {
             .elements
             .iter()
             .map(|el| {
-                let is_secure = el.secure_input
-                    || el.role.eq_ignore_ascii_case("AXSecureTextField")
-                    || el
-                        .subrole
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("AXSecureTextField"));
-                if is_secure {
+                if is_secure_ax_element(el) {
                     AxElementNode {
                         element_id: el.element_id.clone(),
                         role: el.role.clone(),
@@ -435,6 +455,300 @@ impl PrivacyFilter {
             captured_at_us: snapshot.captured_at_us,
         }
     }
+}
+
+/// Returns `true` when an accessibility element represents a password or OS secure-input field.
+pub fn is_secure_ax_element(el: &AxElementNode) -> bool {
+    el.secure_input
+        || el.role.eq_ignore_ascii_case("AXSecureTextField")
+        || el
+            .subrole
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("AXSecureTextField"))
+}
+
+/// Compute a minimal [`AxTreeDelta`] from an optional previous snapshot to `current`.
+pub fn compute_ax_tree_delta(
+    previous: Option<&AxTreeSnapshot>,
+    current: &AxTreeSnapshot,
+) -> AxTreeDelta {
+    let Some(prev) = previous else {
+        return AxTreeDelta {
+            from_frame_rev: None,
+            to_frame_rev: current.frame_rev,
+            app_bundle_id: current.app_bundle_id.clone(),
+            window_title: current.window_title.clone(),
+            window_changed: true,
+            focus_changed: current.focused_element_id.is_some(),
+            focused_element_id: current.focused_element_id.clone(),
+            added: current.elements.clone(),
+            updated: Vec::new(),
+            removed_ids: Vec::new(),
+        };
+    };
+
+    let prev_map: std::collections::BTreeMap<&str, &AxElementNode> = prev
+        .elements
+        .iter()
+        .map(|node| (node.element_id.as_str(), node))
+        .collect();
+    let mut curr_ids = std::collections::BTreeSet::new();
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+
+    for node in &current.elements {
+        curr_ids.insert(node.element_id.as_str());
+        match prev_map.get(node.element_id.as_str()) {
+            None => added.push(node.clone()),
+            Some(old) if *old != node => updated.push(node.clone()),
+            Some(_) => {}
+        }
+    }
+
+    let removed_ids = prev
+        .elements
+        .iter()
+        .filter(|node| !curr_ids.contains(node.element_id.as_str()))
+        .map(|node| node.element_id.clone())
+        .collect();
+
+    AxTreeDelta {
+        from_frame_rev: Some(prev.frame_rev),
+        to_frame_rev: current.frame_rev,
+        app_bundle_id: current.app_bundle_id.clone(),
+        window_title: current.window_title.clone(),
+        window_changed: prev.app_bundle_id != current.app_bundle_id
+            || prev.window_title != current.window_title,
+        focus_changed: prev.focused_element_id != current.focused_element_id,
+        focused_element_id: current.focused_element_id.clone(),
+        added,
+        updated,
+        removed_ids,
+    }
+}
+
+/// Compress an [`AxTreeDelta`] into a privacy-safe compact semantic summary (~15-25 tokens,
+/// bounded by [`COMPACT_AX_DELTA_MAX_CHARS`]) for `tv-tcp/v1` `StateTick.ax_delta`.
+///
+/// Preserves frame revision, application/window context, focused element role & label, inferred
+/// risk tier, and secure-input marker count while strictly dropping raw `value_preview` contents,
+/// pixel bounds, excluded privacy apps, and secure-field metadata.
+pub fn compact_ax_delta_summary(
+    delta: &AxTreeDelta,
+    privacy: &PrivacyFilter,
+    extra_redacted_secure: usize,
+) -> String {
+    if privacy.is_excluded_app(&delta.app_bundle_id)
+        || delta.app_bundle_id.eq_ignore_ascii_case("[REDACTED_APP]")
+    {
+        return format!(
+            "r{} [REDACTED_APP] | risk:destructive | sec:1 | redacted",
+            delta.to_frame_rev
+        );
+    }
+
+    let all_nodes: Vec<&AxElementNode> = delta.added.iter().chain(delta.updated.iter()).collect();
+    let secure_in_delta = all_nodes.iter().filter(|n| is_secure_ax_element(n)).count();
+    let secure_total = secure_in_delta.max(extra_redacted_secure);
+
+    let focused_node = delta
+        .focused_element_id
+        .as_deref()
+        .and_then(|fid| all_nodes.iter().copied().find(|n| n.element_id == fid))
+        .or_else(|| all_nodes.iter().copied().find(|n| n.focused));
+
+    let focus_tag = match focused_node {
+        Some(node) if is_secure_ax_element(node) => "SecureField:[REDACTED]".to_owned(),
+        Some(node) => {
+            let role = short_ax_role(&node.role);
+            let label = node
+                .label
+                .as_deref()
+                .or(node.title.as_deref())
+                .unwrap_or(node.element_id.as_str());
+            let clean_label = compact_text_segment(label, 24);
+            if clean_label.is_empty() {
+                role
+            } else {
+                format!("{role}:{clean_label}")
+            }
+        }
+        None => match delta.focused_element_id.as_deref() {
+            Some(fid) if !fid.trim().is_empty() => {
+                format!("id:{}", compact_text_segment(fid, 20))
+            }
+            _ => "none".to_owned(),
+        },
+    };
+
+    let risk = infer_ax_delta_risk(focused_node, &all_nodes, secure_total);
+    let risk_str = match risk {
+        RiskLevel::Low => "low",
+        RiskLevel::Elevated => "elevated",
+        RiskLevel::Destructive => "destructive",
+    };
+
+    let app = short_app_name(&delta.app_bundle_id);
+    let win = compact_text_segment(&delta.window_title, 24);
+    let mut out = format!("r{} {app}", delta.to_frame_rev);
+    if !win.is_empty() {
+        out.push(' ');
+        out.push_str(&win);
+    }
+    out.push_str(" | ");
+    out.push_str(&focus_tag);
+    out.push_str(" | risk:");
+    out.push_str(risk_str);
+    if secure_total > 0 {
+        out.push_str(&format!(" | sec:{secure_total}"));
+    }
+
+    if out.chars().count() > COMPACT_AX_DELTA_MAX_CHARS {
+        out = out.chars().take(COMPACT_AX_DELTA_MAX_CHARS).collect();
+    }
+    out
+}
+
+fn short_ax_role(role: &str) -> String {
+    let trimmed = role.trim();
+    if trimmed.eq_ignore_ascii_case("AXSecureTextField") {
+        return "SecureField".to_owned();
+    }
+    let stripped = trimmed
+        .strip_prefix("AX")
+        .or_else(|| trimmed.strip_prefix("ax"))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(trimmed);
+    compact_text_segment(stripped, 16)
+}
+
+/// Compress a standalone [`AxTreeSnapshot`] into a compact semantic `StateTick.ax_delta` summary.
+pub fn compact_ax_snapshot_summary(snapshot: &AxTreeSnapshot, privacy: &PrivacyFilter) -> String {
+    let delta = compute_ax_tree_delta(None, snapshot);
+    compact_ax_delta_summary(&delta, privacy, 0)
+}
+
+fn infer_ax_delta_risk(
+    focused: Option<&AxElementNode>,
+    all_nodes: &[&AxElementNode],
+    secure_count: usize,
+) -> RiskLevel {
+    const DESTRUCTIVE_KEYWORDS: &[&str] = &[
+        "delete",
+        "remove",
+        "erase",
+        "destroy",
+        "drop",
+        "uninstall",
+        "format",
+        "transfer",
+        "pay",
+        "purchase",
+        "deploy",
+        "send",
+        "approve",
+        "allow",
+        "grant",
+        "sudo",
+        "reset",
+        "wipe",
+        "confirm",
+    ];
+    const INTERACTIVE_ROLES: &[&str] = &[
+        "AXButton",
+        "AXMenuItem",
+        "AXLink",
+        "AXTextField",
+        "AXSecureTextField",
+        "AXTextArea",
+        "AXCheckBox",
+        "AXPopUpButton",
+        "AXComboBox",
+        "AXRadioButton",
+        "AXSlider",
+    ];
+
+    let is_interactive_role = |role: &str| {
+        INTERACTIVE_ROLES
+            .iter()
+            .any(|candidate| role.eq_ignore_ascii_case(candidate))
+    };
+
+    let has_destructive_cue = |node: &AxElementNode| {
+        if is_secure_ax_element(node) || !node.enabled {
+            return false;
+        }
+        let actionable = is_interactive_role(&node.role) || node.focused;
+        if !actionable {
+            return false;
+        }
+        [
+            node.label.as_deref(),
+            node.title.as_deref(),
+            Some(node.element_id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|text| {
+            let lower = text.to_ascii_lowercase();
+            DESTRUCTIVE_KEYWORDS.iter().any(|kw| lower.contains(kw))
+        })
+    };
+
+    if focused.is_some_and(has_destructive_cue)
+        || all_nodes.iter().copied().any(has_destructive_cue)
+    {
+        return RiskLevel::Destructive;
+    }
+
+    if secure_count > 0
+        || focused.is_some_and(|n| is_interactive_role(&n.role))
+        || all_nodes.iter().any(|n| is_interactive_role(&n.role))
+    {
+        return RiskLevel::Elevated;
+    }
+
+    RiskLevel::Low
+}
+
+fn short_app_name(bundle_id: &str) -> String {
+    let segment = bundle_id
+        .rsplit('.')
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(bundle_id);
+    let clean = compact_text_segment(segment, 20);
+    if clean.is_empty() {
+        "unknown".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn compact_text_segment(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch == '"' || ch == '\'' || ch.is_control() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// Format a sanitized desktop context snapshot into a compact structured text block suitable for
@@ -937,5 +1251,232 @@ mod tests {
             RiskLevel::Destructive.to_prx_risk_class(),
             PrxRiskClass::Destructive
         );
+    }
+
+    #[test]
+    fn compact_ax_delta_preserves_focus_risk_and_secure_marker_while_redacting_secrets() {
+        let filter = PrivacyFilter::default();
+        let raw_secret = "hunter2-ultra-secret";
+        let raw_title_secret = "AdminSecretTitle99";
+        let raw_text_input = "private-draft-note-xyz";
+        let tree = AxTreeSnapshot {
+            frame_rev: 7,
+            app_bundle_id: "com.apple.Safari".into(),
+            app_name: "Safari".into(),
+            window_title: "Deploy Console".into(),
+            focused_element_id: Some("btn-confirm".into()),
+            elements: vec![
+                AxElementNode {
+                    element_id: "btn-confirm".into(),
+                    role: "AXButton".into(),
+                    subrole: None,
+                    title: Some("Confirm".into()),
+                    label: Some("Confirm Deploy".into()),
+                    value_preview: None,
+                    bounds: Some(AxBounds {
+                        x: 100,
+                        y: 200,
+                        width: 120,
+                        height: 36,
+                    }),
+                    enabled: true,
+                    focused: true,
+                    secure_input: false,
+                },
+                AxElementNode {
+                    element_id: "pw-admin".into(),
+                    role: "AXSecureTextField".into(),
+                    subrole: Some("AXSecureTextField".into()),
+                    title: Some(raw_title_secret.into()),
+                    label: Some("Admin Password".into()),
+                    value_preview: Some(raw_secret.into()),
+                    bounds: Some(AxBounds {
+                        x: 100,
+                        y: 250,
+                        width: 200,
+                        height: 30,
+                    }),
+                    enabled: true,
+                    focused: false,
+                    secure_input: true,
+                },
+                AxElementNode {
+                    element_id: "note-1".into(),
+                    role: "AXTextField".into(),
+                    subrole: None,
+                    title: Some("Notes".into()),
+                    label: Some("Release Notes".into()),
+                    value_preview: Some(raw_text_input.into()),
+                    bounds: Some(AxBounds {
+                        x: 100,
+                        y: 300,
+                        width: 300,
+                        height: 80,
+                    }),
+                    enabled: true,
+                    focused: false,
+                    secure_input: false,
+                },
+            ],
+            captured_at_us: 1_234_567,
+        };
+
+        let delta = compute_ax_tree_delta(None, &tree);
+        let raw_json = serde_json::to_string(&delta).unwrap();
+        let summary = compact_ax_delta_summary(&delta, &filter, 0);
+
+        // Compactness check: at least 8x smaller than raw AxTreeDelta JSON and within char cap.
+        assert!(
+            summary.chars().count() <= COMPACT_AX_DELTA_MAX_CHARS,
+            "summary exceeded cap: {summary}"
+        );
+        assert!(
+            raw_json.len() >= summary.len() * 8,
+            "expected >=8x byte compression, got raw={} compact={} ({summary})",
+            raw_json.len(),
+            summary.len()
+        );
+
+        // Critical signals preserved.
+        assert!(summary.contains("r7 "), "missing frame_rev: {summary}");
+        assert!(summary.contains("Safari"), "missing app: {summary}");
+        assert!(
+            summary.contains("Deploy Console"),
+            "missing window: {summary}"
+        );
+        assert!(
+            summary.contains("Button:Confirm Deploy"),
+            "missing focus: {summary}"
+        );
+        assert!(
+            summary.contains("risk:destructive"),
+            "missing risk: {summary}"
+        );
+        assert!(
+            summary.contains("sec:1"),
+            "missing secure marker: {summary}"
+        );
+
+        // Negative control: 100% privacy redaction (zero raw secrets or value_preview leakage).
+        assert!(!summary.contains(raw_secret));
+        assert!(!summary.contains(raw_title_secret));
+        assert!(!summary.contains(raw_text_input));
+    }
+
+    #[test]
+    fn compact_ax_delta_redacts_focused_secure_input_and_excluded_apps() {
+        let filter = PrivacyFilter::default();
+
+        // Focused secure input must strip id/title/label/value_preview completely.
+        let pw_secret = "s3cr3t-p@ss-focused";
+        let pw_label = "VaultMasterKeyLabel";
+        let focused_secure_tree = AxTreeSnapshot {
+            frame_rev: 9,
+            app_bundle_id: "com.apple.Safari".into(),
+            app_name: "Safari".into(),
+            window_title: "Sign In".into(),
+            focused_element_id: Some("pw-focused-secret-id".into()),
+            elements: vec![AxElementNode {
+                element_id: "pw-focused-secret-id".into(),
+                role: "AXSecureTextField".into(),
+                subrole: Some("AXSecureTextField".into()),
+                title: Some("SecretTitle".into()),
+                label: Some(pw_label.into()),
+                value_preview: Some(pw_secret.into()),
+                bounds: None,
+                enabled: true,
+                focused: true,
+                secure_input: true,
+            }],
+            captured_at_us: 2_000_000,
+        };
+        let focused_summary = compact_ax_snapshot_summary(&focused_secure_tree, &filter);
+        assert!(focused_summary.contains("SecureField:[REDACTED]"));
+        assert!(focused_summary.contains("sec:1"));
+        assert!(focused_summary.contains("risk:elevated"));
+        assert!(!focused_summary.contains(pw_secret));
+        assert!(!focused_summary.contains(pw_label));
+        assert!(!focused_summary.contains("pw-focused-secret-id"));
+        assert!(!focused_summary.contains("SecretTitle"));
+
+        // Privacy-excluded app must be stripped completely regardless of contents.
+        let excluded_tree = AxTreeSnapshot {
+            frame_rev: 10,
+            app_bundle_id: "com.1password.1password".into(),
+            app_name: "1Password".into(),
+            window_title: "Private Vault - TopSecretAccount".into(),
+            focused_element_id: Some("btn-copy".into()),
+            elements: vec![AxElementNode {
+                element_id: "btn-copy".into(),
+                role: "AXButton".into(),
+                subrole: None,
+                title: Some("Copy Secret".into()),
+                label: Some("Copy Secret".into()),
+                value_preview: Some("api-key-9999".into()),
+                bounds: None,
+                enabled: true,
+                focused: true,
+                secure_input: false,
+            }],
+            captured_at_us: 3_000_000,
+        };
+        let excluded_summary = compact_ax_snapshot_summary(&excluded_tree, &filter);
+        assert_eq!(
+            excluded_summary,
+            "r10 [REDACTED_APP] | risk:destructive | sec:1 | redacted"
+        );
+        assert!(!excluded_summary.contains("1Password"));
+        assert!(!excluded_summary.contains("TopSecretAccount"));
+        assert!(!excluded_summary.contains("Copy Secret"));
+        assert!(!excluded_summary.contains("api-key-9999"));
+    }
+
+    #[test]
+    fn compact_ax_delta_sensitivity_and_multibyte_cap_controls() {
+        let filter = PrivacyFilter::default();
+        let base_tree = AxTreeSnapshot {
+            frame_rev: 1,
+            app_bundle_id: "com.apple.Notes".into(),
+            app_name: "Notes".into(),
+            window_title: "日常笔记很长很长很长很长很长很长很长很长很长".into(),
+            focused_element_id: Some("lbl-1".into()),
+            elements: vec![AxElementNode {
+                element_id: "lbl-1".into(),
+                role: "AXStaticText".into(),
+                subrole: None,
+                title: Some("只读摘要内容很长很长很长很长很长很长".into()),
+                label: None,
+                value_preview: None,
+                bounds: None,
+                enabled: true,
+                focused: true,
+                secure_input: false,
+            }],
+            captured_at_us: 100,
+        };
+        let s1 = compact_ax_snapshot_summary(&base_tree, &filter);
+        assert!(s1.chars().count() <= COMPACT_AX_DELTA_MAX_CHARS);
+        assert!(s1.contains("risk:low"));
+        assert!(!s1.contains("sec:"));
+
+        // Negative control (sensitivity): changing frame_rev or adding a destructive button changes output.
+        let mut mutated = base_tree.clone();
+        mutated.frame_rev = 2;
+        mutated.elements.push(AxElementNode {
+            element_id: "btn-del".into(),
+            role: "AXButton".into(),
+            subrole: None,
+            title: Some("Delete All".into()),
+            label: None,
+            value_preview: None,
+            bounds: None,
+            enabled: true,
+            focused: false,
+            secure_input: false,
+        });
+        let s2 = compact_ax_snapshot_summary(&mutated, &filter);
+        assert_ne!(s1, s2);
+        assert!(s2.contains("r2 "));
+        assert!(s2.contains("risk:destructive"));
     }
 }

@@ -58,6 +58,16 @@ Core safety invariants enforced by `CompanionSession`:
 3. **Unbypassable `HumanConfirmProof`**: Automated or untrusted origins (`model`, `mcp`, `remote_client`) can never confirm gated actions or clear `Paused` / `EmergencyStopped`. Under default policy, destructive actions in `drive` mode and any resume from `EmergencyStopped` or local physical preemption require `LocalPhysical` confirmation.
 4. **Dual-End Barge-In**: Interruption from either mobile or desktop emits both `CancelTvTurn` (`tv-tcp/v1 ControlInterrupt`) and `CancelPrxRun` (`POST /api/sessions/{id}/runs/{run_id}/cancel`).
 
+## Compact `StateTick.ax_delta` Encoding
+
+On the `tv-tcp/v1` pre-judgment fast track (Loop-1 target `8.0 ms`), Aura compresses verbose `AxTreeDelta` payloads into a bounded single-line semantic summary (`compact_ax_delta_summary`, capped at 140 characters / ~15–25 tokens):
+
+```text
+r1 Safari Deploy Console | Button:Confirm Deploy | risk:destructive | sec:1
+```
+
+The summary preserves frame revision (`r<rev>`), short application and window context, focused control role/label, inferred risk tier (`low` / `elevated` / `destructive`), and secure-input presence (`sec:<count>`), while dropping pixel bounds, raw `value_preview` fields, secure-input metadata (`SecureField:[REDACTED]`), and privacy-excluded applications (`[REDACTED_APP]`).
+
 ## Six Clocks Telemetry
 
 Latency samples travel on the wire in monotonic microseconds (`SixClocksSampleUs`: `six_clocks_t0_us`, `observation_us`, `transport_us`, `inference_us`, `dispatch_us`, `app_response_us`, `feedback_us`) and convert cleanly via `.to_ms()` into millisecond breakdowns (`SixClocksBreakdownMs`) for OpenPRX telemetry logs.

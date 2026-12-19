@@ -890,6 +890,15 @@ pub struct StateTickPayload {
     pub escalate_threshold: Option<f64>,
 }
 
+impl StateTickPayload {
+    /// Attach a compact semantic `ax_delta` summary string (~20-30 tokens) rather than verbose
+    /// raw accessibility tree JSON.
+    pub fn with_compact_ax_delta(mut self, summary: impl Into<String>) -> Self {
+        self.ax_delta = Some(Value::String(summary.into()));
+        self
+    }
+}
+
 /// Per-domain value head scores returned inside [`JevPreJudgePayload`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JevDomainScores {

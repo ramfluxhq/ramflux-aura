@@ -10,8 +10,8 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use rfa_protocol::companion::{
-    AxTreeSnapshot, COMPANION_BASELINE_CONTEXT_TOKENS, COMPANION_PROTOCOL_VERSION,
-    ControlSafetyMode, OverlayAnnotation, PrxRiskClass,
+    AxTreeDelta, AxTreeSnapshot, COMPANION_BASELINE_CONTEXT_TOKENS, COMPANION_PROTOCOL_VERSION,
+    ControlSafetyMode, OverlayAnnotation, PrivacyFilter, PrxRiskClass, compact_ax_delta_summary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,6 +72,21 @@ pub struct DesktopObserveResponse {
     pub redacted_secure_fields: usize,
     pub state: String,
     pub delta: Value,
+}
+
+impl DesktopObserveResponse {
+    /// Strictly decode `self.delta` as a PRX [`AxTreeDelta`] and compress it into a privacy-safe
+    /// compact semantic summary (~20-30 tokens) suitable for `tv-tcp/v1` `StateTick.ax_delta`.
+    pub fn compact_ax_delta(&self, privacy: &PrivacyFilter) -> Result<String, SkydiveMcpError> {
+        let parsed: AxTreeDelta = serde_json::from_value(self.delta.clone()).map_err(|e| {
+            SkydiveMcpError::Decode(format!("invalid desktop_observe AxTreeDelta payload: {e}"))
+        })?;
+        Ok(compact_ax_delta_summary(
+            &parsed,
+            privacy,
+            self.redacted_secure_fields,
+        ))
+    }
 }
 
 /// Parsed response from `overlay_annotate`.
@@ -446,5 +461,62 @@ mod tests {
         let sent = String::from_utf8(sink).unwrap();
         assert!(sent.contains("\"baseline_context_tokens\":1048576"));
         assert!(sent.contains("\"aura-companion/v1\""));
+    }
+
+    #[test]
+    fn desktop_observe_compact_ax_delta_compresses_and_rejects_invalid_schema() {
+        let obs = DesktopObserveResponse {
+            frame_rev: 1,
+            redacted_secure_fields: 1,
+            state: "observing".into(),
+            delta: json!({
+                "from_frame_rev": null,
+                "to_frame_rev": 1,
+                "app_bundle_id": "com.apple.Safari",
+                "window_title": "Deploy Console",
+                "window_changed": true,
+                "focus_changed": true,
+                "focused_element_id": "btn-confirm",
+                "added": [
+                    {
+                        "element_id": "btn-confirm",
+                        "role": "AXButton",
+                        "title": "Confirm",
+                        "label": "Confirm Deploy",
+                        "enabled": true,
+                        "focused": true,
+                        "secure_input": false
+                    },
+                    {
+                        "element_id": "pw-admin",
+                        "role": "AXSecureTextField",
+                        "subrole": "AXSecureTextField",
+                        "value_preview": "[REDACTED_SECURE_INPUT]",
+                        "enabled": true,
+                        "focused": false,
+                        "secure_input": true
+                    }
+                ],
+                "updated": [],
+                "removed_ids": []
+            }),
+        };
+
+        let compact = obs.compact_ax_delta(&PrivacyFilter::default()).unwrap();
+        assert!(compact.contains("r1 "));
+        assert!(compact.contains("Button:Confirm Deploy"));
+        assert!(compact.contains("risk:destructive"));
+        assert!(compact.contains("sec:1"));
+        assert!(compact.len() < obs.delta.to_string().len() / 5);
+
+        // Negative control: unknown/malformed schema must fail closed (zero silent fallback).
+        let malformed = DesktopObserveResponse {
+            delta: json!({"unexpected_field": 123}),
+            ..obs
+        };
+        assert!(matches!(
+            malformed.compact_ax_delta(&PrivacyFilter::default()),
+            Err(SkydiveMcpError::Decode(_))
+        ));
     }
 }
