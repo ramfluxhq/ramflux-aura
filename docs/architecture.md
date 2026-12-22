@@ -92,7 +92,7 @@ Host: events -> SharedAppState (orb state, transcript, issue card), session reco
 
 Recognition, voice activity and synthesis are the call pipeline's own providers and, for recognition,
 its own stage; the dialogue is a port (`DialogueBackend`) with one adapter today (OpenAI-compatible
-chat completions, SSE) and a registered placeholder for the future OpenPRX agent that resolves to a
+chat completions, SSE) and a registered placeholder for the future PRX agent that resolves to a
 typed "not available yet" problem. `scripts/dev/assistant-harness.sh` runs the loop on recorded speech
 without a microphone or speakers and reports latencies.
 

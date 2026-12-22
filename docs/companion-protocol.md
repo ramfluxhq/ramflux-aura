@@ -1,6 +1,6 @@
 # Desktop Companion and Mobile Realtime Protocol (`aura-companion/v1`)
 
-This document specifies the `aura-companion/v1` protocol implemented in `rfa-protocol::companion` and `rfa-session::companion`. It connects mobile clients (`ramflux-ios` and `ramflux-android`) to local Tensvode (`tv`) and OpenPRX (`prx`) runtimes through the Ramflux Aura desktop companion layer.
+This document specifies the `aura-companion/v1` protocol implemented in `rfa-protocol::companion` and `rfa-session::companion`. It connects mobile clients (`ramflux-ios` and `ramflux-android`) to local Tensvode (`tv`) and PRX (`prx`) runtimes through the Ramflux Aura desktop companion layer.
 
 ## Architecture Overview
 
@@ -8,13 +8,13 @@ This document specifies the `aura-companion/v1` protocol implemented in `rfa-pro
 flowchart LR
     Mobile["ramflux-ios / ramflux-android"] -->|"WebRTC (Opus 20 ms + DataChannel)<br/>or LAN / Loopback Fallback"| Aura["Ramflux Aura Companion Layer<br/>(Privacy Filter + Safety Gate)"]
     Aura -->|"Fast Track: tv-tcp/v1<br/>(Text / StateTick / JevPreJudge)"| TV["Local Tensvode (tv)"]
-    Aura -->|"Slow Track: /api/sessions<br/>(deliver: turn | context)"| PRX["Local OpenPRX Gateway (prx)"]
+    Aura -->|"Slow Track: /api/sessions<br/>(deliver: turn | context)"| PRX["Local PRX Gateway (prx)"]
 ```
 
 Responsibilities are split across two layers:
 
 - **Ramflux Aura (Edge Media and Physical Anchor)**: terminates WebRTC/LAN media, strips excluded apps and OS secure-input fields before any context leaves the host, monitors physical mouse/keyboard deadband takeover (`12 px`, `40 ms` debounce) and double-`Esc` emergency stop (`<15 ms` target), and enforces local physical confirmation locks.
-- **OpenPRX Gateway and Skydive Controller**: handles agent tool execution, long-term session history, `decision_endpoint` routing, secondary safety-fence enforcement, and telemetry persistence.
+- **PRX Gateway and Skydive Controller**: handles agent tool execution, long-term session history, `decision_endpoint` routing, secondary safety-fence enforcement, and telemetry persistence.
 
 ## Session Naming and Authentication
 
@@ -25,11 +25,11 @@ Responsibilities are split across two layers:
    - `desktop_context`: sanitized foreground window summaries.
    - `skydive_observe`: read-only accessibility deltas, dirty tiles, and `Guide` annotations.
    - `skydive_act`: desktop actuation under active safety mode and confirmation gates.
-   - `prx_agent`: routing turns and context sync to the local OpenPRX Gateway.
+   - `prx_agent`: routing turns and context sync to the local PRX Gateway.
 
 ## PRX Gateway Message Compatibility
 
-OpenPRX `POST /api/sessions/{id}/message` rejects unknown top-level JSON fields (`#[serde(deny_unknown_fields)]`). `RfMessagePayload` mirrors the exact accepted schema:
+PRX `POST /api/sessions/{id}/message` rejects unknown top-level JSON fields (`#[serde(deny_unknown_fields)]`). `RfMessagePayload` mirrors the exact accepted schema:
 
 - `client_message_id`
 - `agent` (optional)
@@ -70,4 +70,4 @@ The summary preserves frame revision (`r<rev>`), short application and window co
 
 ## Six Clocks Telemetry
 
-Latency samples travel on the wire in monotonic microseconds (`SixClocksSampleUs`: `six_clocks_t0_us`, `observation_us`, `transport_us`, `inference_us`, `dispatch_us`, `app_response_us`, `feedback_us`) and convert cleanly via `.to_ms()` into millisecond breakdowns (`SixClocksBreakdownMs`) for OpenPRX telemetry logs.
+Latency samples travel on the wire in monotonic microseconds (`SixClocksSampleUs`: `six_clocks_t0_us`, `observation_us`, `transport_us`, `inference_us`, `dispatch_us`, `app_response_us`, `feedback_us`) and convert cleanly via `.to_ms()` into millisecond breakdowns (`SixClocksBreakdownMs`) for PRX telemetry logs.
