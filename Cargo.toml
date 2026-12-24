@@ -88,7 +88,7 @@ rubato = { version = "0.15" }
 cc = { version = "1" }
 
 # Storage
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 # Utilities
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
