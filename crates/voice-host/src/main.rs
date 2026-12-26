@@ -1,14 +1,34 @@
 //! `rfa-voice-host` headless daemon binary.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use rfa_config::AppConfig;
-use rfa_config::paths::AppPaths;
+use rfa_config::paths::{AppPaths, DATA_DIR_ENV};
+use rfa_config::{AppConfig, AppConfigManager, CONFIG_FILE_NAME, ConfigManager};
 use rfa_media::Lang;
 use rfa_voice_host::{LiveProviderFactory, VoiceBackendFactory, VoiceHostConfig, VoiceHostServer};
 use rfa_voice_host_client::default_socket_path;
+
+fn load_host_config(data_dir_override: Option<&Path>) -> AppConfig {
+    if let Some(dir) = data_dir_override
+        && dir.join(CONFIG_FILE_NAME).is_file()
+        && let Ok(cfg) = ConfigManager::new(dir.to_path_buf()).load()
+    {
+        return cfg;
+    }
+    if let Some(env_dir) = std::env::var_os(DATA_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && env_dir.join(CONFIG_FILE_NAME).is_file()
+        && let Ok(cfg) = ConfigManager::new(env_dir).load()
+    {
+        return cfg;
+    }
+    AppConfigManager::with_default_dir()
+        .and_then(|mgr| mgr.load())
+        .unwrap_or_default()
+}
 
 struct CliArgs {
     socket: Option<PathBuf>,
@@ -88,7 +108,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let cfg = AppConfig::default();
+    let cfg = load_host_config(args.data_dir.as_deref());
     let paths = match AppPaths::resolve_with(&cfg, args.data_dir.as_deref()) {
         Ok(p) => p,
         Err(e) => {

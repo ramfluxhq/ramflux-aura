@@ -70,10 +70,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libgtk-3-dev libxdo-dev
 
       - name: Clippy
-        run: cargo clippy --workspace --exclude rfa-desktop --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude rfa-desktop --exclude rfa-voice-host --all-targets -- -D warnings && cargo clippy -p rfa-voice-host --no-default-features --all-targets -- -D warnings
 
       - name: Check compilation
-        run: cargo check --workspace --exclude rfa-desktop
+        run: cargo check --workspace --exclude rfa-desktop --exclude rfa-voice-host && cargo check -p rfa-voice-host --no-default-features
 
   test:
     name: Test (${{ matrix.os }})
@@ -86,7 +86,7 @@ jobs:
             args: --workspace
             test_flags: ""
           - os: ubuntu-latest
-            args: --workspace --exclude rfa-desktop
+            args: --workspace --exclude rfa-desktop --exclude rfa-voice-host
             test_flags: "-- --test-threads=1"
     runs-on: ${{ matrix.os }}
     steps:
@@ -102,6 +102,10 @@ jobs:
 
       - name: Run tests
         run: cargo test ${{ matrix.args }} ${{ matrix.test_flags }}
+
+      - name: Run portable voice-host tests (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test -p rfa-voice-host --no-default-features -- --test-threads=1
 
   build:
     name: Build Desktop & FFI (macos-latest)

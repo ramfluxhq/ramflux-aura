@@ -12,7 +12,13 @@ name = "rfa-voice-host"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["qwentts", "transcribe", "apple-translation"]
+# Native local inference runtimes (mirroring `apps/desktop/Cargo.toml`), built as `@rpath` dynamic
+# libraries into `target/<profile>/native-libs/` and linked via `build.rs`.
+qwentts = ["dep:rfa-adapters", "rfa-adapters/qwentts", "rfa-providers/qwentts"]
+transcribe = ["dep:rfa-adapters", "rfa-adapters/transcribe", "rfa-providers/transcribe"]
+apple-translation = ["dep:rfa-adapters", "rfa-adapters/apple-translation", "rfa-providers/apple-translation"]
+native-macos = ["qwentts", "transcribe", "apple-translation"]
 # Deterministic scripted providers for automated dual-process E2E verification ONLY.
 # Off by default: production builds never compile test fixtures or mock backends.
 test-fixtures = ["rfa-ports/fakes"]
@@ -20,6 +26,7 @@ test-fixtures = ["rfa-ports/fakes"]
 [dependencies]
 libc = { workspace = true }
 parking_lot = { workspace = true }
+rfa-adapters = { workspace = true, optional = true }
 rfa-audio = { workspace = true }
 rfa-config = { workspace = true }
 rfa-media = { workspace = true }

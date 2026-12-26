@@ -5,7 +5,10 @@
 //! (zero duplicate weight loading) and fail closed with structured [`ProblemReport`] errors whenever
 //! any required model or runtime is missing or unverified.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use rfa_config::AppConfig;
@@ -135,6 +138,113 @@ impl ModelSource for StoreModels {
 /// Production backend factory wrapping one shared [`ProviderRegistry`] (zero duplicate model loads).
 pub struct LiveProviderFactory {
     registry: Arc<ProviderRegistry>,
+    config: AppConfig,
+    voice_dirs: Option<VoiceDirs>,
+}
+
+#[derive(serde::Deserialize)]
+struct LocalPresetMeta {
+    #[serde(default)]
+    language: Option<String>,
+}
+
+fn valid_preset_dir_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Inspect `<presets_dir>/<name>/reference.wav` + optional `preset.json` (`{"language": ...}`).
+/// Returns `Some(true)` if the preset explicitly targets `lang` (or carries a `-{lang}`/`_{lang}`
+/// suffix without a conflicting `preset.json`), `Some(false)` if it is a valid language-neutral
+/// preset compatible with `lang`, and `None` if missing, malformed, or explicitly bound to another
+/// language.
+fn inspect_local_preset(presets_dir: &Path, name: &str, lang: Lang) -> Option<bool> {
+    let name = name.trim();
+    if !valid_preset_dir_id(name) {
+        return None;
+    }
+    let dir = presets_dir.join(name);
+    if !dir.is_dir() || !dir.join("reference.wav").is_file() {
+        return None;
+    }
+    let declared_lang = match fs::read_to_string(dir.join("preset.json")) {
+        Ok(text) => {
+            let parsed: LocalPresetMeta = serde_json::from_str(&text).ok()?;
+            match parsed
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+            {
+                Some(tag) => {
+                    let found = Lang::from_str(tag).ok().or_else(|| {
+                        tag.split(['-', '_'])
+                            .next()
+                            .and_then(|p| Lang::from_str(p).ok())
+                    })?;
+                    if found != lang {
+                        return None;
+                    }
+                    Some(found)
+                }
+                None => None,
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let lower = name.to_ascii_lowercase();
+    let suffix_dash = format!("-{}", lang.code());
+    let suffix_under = format!("_{}", lang.code());
+    let exact_match = declared_lang == Some(lang)
+        || lower == lang.code()
+        || lower.ends_with(&suffix_dash)
+        || lower.ends_with(&suffix_under);
+    Some(exact_match)
+}
+
+fn discover_installed_preset(presets_dir: &Path, lang: Lang) -> Option<String> {
+    let rd = fs::read_dir(presets_dir).ok()?;
+    let mut names = BTreeSet::new();
+    for entry in rd.flatten() {
+        if let Ok(name) = entry.file_name().into_string()
+            && valid_preset_dir_id(&name)
+        {
+            names.insert(name);
+        }
+    }
+    let mut neutral_fallback = None;
+    for name in names {
+        match inspect_local_preset(presets_dir, &name, lang) {
+            Some(true) => return Some(name),
+            Some(false) if neutral_fallback.is_none() => {
+                neutral_fallback = Some(name);
+            }
+            _ => {}
+        }
+    }
+    neutral_fallback
+}
+
+fn has_enrolled_voice_profile(voices_dir: &Path, profile_id: &str, lang: Lang) -> bool {
+    let base = profile_id.trim();
+    if !valid_preset_dir_id(base) {
+        return false;
+    }
+    let candidates = [
+        format!("{base}-{}", lang.code()),
+        base.to_owned(),
+        format!("{base}-zh"),
+        format!("{base}-en"),
+        format!("{base}-ru"),
+    ];
+    candidates.iter().any(|id| {
+        valid_preset_dir_id(id)
+            && voices_dir.join(id).join("reference.wav").is_file()
+            && voices_dir.join(id).join("profile.json").is_file()
+    })
 }
 
 impl LiveProviderFactory {
@@ -142,24 +252,106 @@ impl LiveProviderFactory {
     pub fn open(config: &AppConfig, paths: &AppPaths) -> Result<Self, String> {
         let catalogue = Arc::new(Catalogue::embedded());
         let models = StoreModels::open(paths.models_dir.clone(), Arc::clone(&catalogue))?;
+        let voice_dirs = VoiceDirs::from_paths(paths);
         let registry = Arc::new(ProviderRegistry::new(
             config,
             catalogue,
             Arc::new(models),
             Arc::new(EnvCredentials::from_process()),
-            VoiceDirs::from_paths(paths),
+            voice_dirs.clone(),
         ));
-        Ok(Self { registry })
+        Ok(Self {
+            registry,
+            config: config.clone(),
+            voice_dirs: Some(voice_dirs),
+        })
     }
 
     /// Wrap an already-constructed [`ProviderRegistry`].
     pub fn from_registry(registry: Arc<ProviderRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            config: AppConfig::default(),
+            voice_dirs: None,
+        }
     }
 
-    fn voice_choice(voice_id: Option<&str>) -> VoiceChoice {
-        match voice_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => VoiceChoice::Preset(name.to_owned()),
+    /// Resolve a requested `voice_id` into a [`VoiceChoice`] for `lang`.
+    ///
+    /// - Explicit `"clone"` / `"own_clone"` selects [`VoiceChoice::OwnClone`].
+    /// - Any explicit non-empty preset other than `"default"` passes through verbatim so unknown
+    ///   preset names fail closed (`VoicePresetUnknown`) without silent substitution.
+    /// - `None`, `Some("")`, or `Some("default")` resolves deterministically from:
+    ///   1. An explicit `"default"` preset directory if installed and compatible with `lang`;
+    ///   2. Configured `assistant.voice_preset` / `voice.incoming_preset` / `voice.fallback_preset`;
+    ///   3. Configured `OwnClone` when `voice.self_profile_id` is enrolled on disk;
+    ///   4. Installed presets under `<data_dir>/voice-presets/` (preferring language-matched
+    ///      presets before cross-lingual presets);
+    ///   5. Fail-closed fallback (`""` or `"default"`) when no preset or profile exists on disk.
+    pub fn voice_choice_for_lang(&self, voice_id: Option<&str>, lang: Lang) -> VoiceChoice {
+        let trimmed = voice_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(raw) = trimmed {
+            if raw.eq_ignore_ascii_case("clone") || raw.eq_ignore_ascii_case("own_clone") {
+                return VoiceChoice::OwnClone;
+            }
+            if !raw.eq_ignore_ascii_case("default") {
+                return VoiceChoice::Preset(raw.to_owned());
+            }
+            if let Some(dirs) = &self.voice_dirs
+                && inspect_local_preset(&dirs.presets, "default", lang).is_some()
+            {
+                return VoiceChoice::Preset("default".to_owned());
+            }
+        }
+
+        for configured in [
+            self.config.assistant.voice_preset.trim(),
+            self.config.voice.incoming_preset.trim(),
+            self.config.voice.fallback_preset.trim(),
+        ] {
+            if configured.is_empty() {
+                continue;
+            }
+            let ok_on_disk = self
+                .voice_dirs
+                .as_ref()
+                .is_none_or(|dirs| inspect_local_preset(&dirs.presets, configured, lang).is_some());
+            if ok_on_disk {
+                return VoiceChoice::Preset(configured.to_owned());
+            }
+        }
+
+        if (self
+            .config
+            .assistant
+            .voice
+            .trim()
+            .eq_ignore_ascii_case("clone")
+            || self.config.voice.use_clone_outgoing)
+            && !self.config.voice.self_profile_id.trim().is_empty()
+            && self.voice_dirs.as_ref().is_some_and(|dirs| {
+                has_enrolled_voice_profile(&dirs.profiles, &self.config.voice.self_profile_id, lang)
+            })
+        {
+            return VoiceChoice::OwnClone;
+        }
+
+        if let Some(dirs) = &self.voice_dirs
+            && let Some(discovered) = discover_installed_preset(&dirs.presets, lang)
+        {
+            return VoiceChoice::Preset(discovered);
+        }
+
+        if !self.config.voice.self_profile_id.trim().is_empty()
+            && self.voice_dirs.as_ref().is_some_and(|dirs| {
+                has_enrolled_voice_profile(&dirs.profiles, &self.config.voice.self_profile_id, lang)
+            })
+        {
+            return VoiceChoice::OwnClone;
+        }
+
+        match trimmed {
+            Some(default_name) => VoiceChoice::Preset(default_name.to_owned()),
             None => VoiceChoice::Preset(String::new()),
         }
     }
@@ -188,13 +380,13 @@ impl VoiceBackendFactory for LiveProviderFactory {
         if let Err(p) = self.registry.resolve_vad() {
             problems.extend(p.iter().map(problem_to_report));
         }
-        let voice = Self::voice_choice(voice_id);
         match mode {
             SessionMode::AgentWork => {
                 if let Err(p) = self.registry.resolve_asr(far_lang) {
                     problems.extend(p.iter().map(problem_to_report));
                 }
-                if let Err(p) = self.registry.resolve_tts(near_lang, &voice) {
+                let near_voice = self.voice_choice_for_lang(voice_id, near_lang);
+                if let Err(p) = self.registry.resolve_tts(near_lang, &near_voice) {
                     problems.extend(p.iter().map(problem_to_report));
                 }
             }
@@ -211,10 +403,12 @@ impl VoiceBackendFactory for LiveProviderFactory {
                 if let Err(p) = self.registry.resolve_mt(far_lang, near_lang) {
                     problems.extend(p.iter().map(problem_to_report));
                 }
-                if let Err(p) = self.registry.resolve_tts(far_lang, &voice) {
+                let far_voice = self.voice_choice_for_lang(voice_id, far_lang);
+                if let Err(p) = self.registry.resolve_tts(far_lang, &far_voice) {
                     problems.extend(p.iter().map(problem_to_report));
                 }
-                if let Err(p) = self.registry.resolve_tts(near_lang, &voice) {
+                let near_voice = self.voice_choice_for_lang(voice_id, near_lang);
+                if let Err(p) = self.registry.resolve_tts(near_lang, &near_voice) {
                     problems.extend(p.iter().map(problem_to_report));
                 }
             }
@@ -243,7 +437,7 @@ impl VoiceBackendFactory for LiveProviderFactory {
                 None
             }
         };
-        let voice = Self::voice_choice(req.voice_id.as_deref());
+        let voice = self.voice_choice_for_lang(req.voice_id.as_deref(), near_lang);
         let tts_spec = match self.registry.resolve_tts(near_lang, &voice) {
             Ok(t) => Some(t.primary),
             Err(p) => {
@@ -305,8 +499,6 @@ impl VoiceBackendFactory for LiveProviderFactory {
                 None
             }
         };
-        let voice = Self::voice_choice(req.voice_id.as_deref());
-
         let mut lane_specs = Vec::new();
         for &lane in &req.active_lanes {
             let (direction, source_lang, target_lang) = match lane {
@@ -327,7 +519,8 @@ impl VoiceBackendFactory for LiveProviderFactory {
                     None
                 }
             };
-            let tts = match self.registry.resolve_tts(target_lang, &voice) {
+            let target_voice = self.voice_choice_for_lang(req.voice_id.as_deref(), target_lang);
+            let tts = match self.registry.resolve_tts(target_lang, &target_voice) {
                 Ok(t) => Some(t.primary),
                 Err(p) => {
                     problems.extend(p.iter().map(problem_to_report));
@@ -866,6 +1059,135 @@ pub mod fixtures {
                 });
             }
             Ok(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use rfa_config::AppConfig;
+    use rfa_config::paths::AppPaths;
+    use rfa_media::Lang;
+    use rfa_providers::VoiceChoice;
+
+    use super::LiveProviderFactory;
+
+    fn test_paths(tmp: &tempfile::TempDir, cfg: &AppConfig) -> AppPaths {
+        let root = tmp.path();
+        AppPaths::from_roots(
+            root.join("config"),
+            root.join("data"),
+            root.join("data").join("models"),
+            cfg,
+        )
+    }
+
+    #[test]
+    fn default_voice_choice_discovers_installed_presets_and_fails_closed_when_absent_or_unknown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = AppConfig::default();
+        let paths = test_paths(&tmp, &cfg);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        // Negative Control 1: Empty `voice-presets/` and `voices/` must NOT invent a fake voice;
+        // `None` -> `Preset("")`, `Some("default")` -> `Preset("default")` so TTS resolution fails closed.
+        let empty_factory = LiveProviderFactory::open(&cfg, &paths).expect("open factory");
+        assert_eq!(
+            empty_factory.voice_choice_for_lang(None, Lang::Zh),
+            VoiceChoice::Preset(String::new())
+        );
+        assert_eq!(
+            empty_factory.voice_choice_for_lang(Some("default"), Lang::En),
+            VoiceChoice::Preset("default".to_owned())
+        );
+
+        // Positive Control 1: Language-tagged presets (`calm-zh` + `warm-en`) resolve automatically
+        // per target language for both `None` (`aura.host.manage status`) and `Some("default")`.
+        let presets_dir = paths.data_dir.join("voice-presets");
+        fs::create_dir_all(presets_dir.join("calm-zh")).expect("mkdir calm-zh");
+        fs::write(
+            presets_dir.join("calm-zh").join("reference.wav"),
+            b"RIFF....WAVE",
+        )
+        .expect("wav");
+        fs::write(
+            presets_dir.join("calm-zh").join("preset.json"),
+            r#"{"language":"zh"}"#,
+        )
+        .expect("preset.json");
+
+        fs::create_dir_all(presets_dir.join("warm-en")).expect("mkdir warm-en");
+        fs::write(
+            presets_dir.join("warm-en").join("reference.wav"),
+            b"RIFF....WAVE",
+        )
+        .expect("wav");
+        fs::write(
+            presets_dir.join("warm-en").join("preset.json"),
+            r#"{"language":"en"}"#,
+        )
+        .expect("preset.json");
+
+        let factory = LiveProviderFactory::open(&cfg, &paths).expect("open factory");
+        assert_eq!(
+            factory.voice_choice_for_lang(None, Lang::Zh),
+            VoiceChoice::Preset("calm-zh".to_owned())
+        );
+        assert_eq!(
+            factory.voice_choice_for_lang(Some("default"), Lang::Zh),
+            VoiceChoice::Preset("calm-zh".to_owned())
+        );
+        assert_eq!(
+            factory.voice_choice_for_lang(None, Lang::En),
+            VoiceChoice::Preset("warm-en".to_owned())
+        );
+        assert_eq!(
+            factory.voice_choice_for_lang(Some("default"), Lang::En),
+            VoiceChoice::Preset("warm-en".to_owned())
+        );
+        assert_eq!(
+            factory.voice_choice_for_lang(Some("clone"), Lang::Zh),
+            VoiceChoice::OwnClone
+        );
+
+        // Negative Control 2: Explicit unknown preset ID must NEVER silently fall back to `calm-zh`
+        // or `warm-en`; it must pass through verbatim and fail closed with `VoicePresetUnknown`.
+        assert_eq!(
+            factory.voice_choice_for_lang(Some("nonexistent-preset"), Lang::Zh),
+            VoiceChoice::Preset("nonexistent-preset".to_owned())
+        );
+    }
+
+    #[cfg(all(
+        feature = "qwentts",
+        feature = "transcribe",
+        feature = "apple-translation"
+    ))]
+    #[test]
+    fn default_macos_features_compile_all_native_runtimes_with_zero_runtime_not_built_in_problems()
+    {
+        use rfa_protocol::voice_rpc::SessionMode;
+
+        use super::VoiceBackendFactory;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = AppConfig::default();
+        let paths = test_paths(&tmp, &cfg);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let factory = LiveProviderFactory::open(&cfg, &paths).expect("open factory");
+        for mode in [SessionMode::AgentWork, SessionMode::CallTranslation] {
+            let problems = factory.check_models(mode, Lang::Zh, Lang::En, None);
+            assert!(
+                !problems.is_empty(),
+                "empty temp model store must still fail closed with model_not_installed"
+            );
+            assert!(
+                !problems.iter().any(|p| p.kind == "runtime_not_built_in"),
+                "native runtimes must all be built in for {mode:?}, got problems: {problems:?}"
+            );
         }
     }
 }
