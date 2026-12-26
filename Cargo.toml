@@ -18,6 +18,8 @@ members = [
     "crates/providers",
     "crates/media",
     "crates/ports",
+    "crates/voice-host-client",
+    "crates/voice-host",
     "crates/native/qwentts-sys",
     "crates/native/transcribe-sys",
     "crates/native/apple-translation-sys",
@@ -51,6 +53,7 @@ rfa-models = { path = "crates/models" }
 rfa-providers = { path = "crates/providers" }
 rfa-media = { path = "crates/media" }
 rfa-ports = { path = "crates/ports" }
+rfa-voice-host-client = { path = "crates/voice-host-client" }
 rfa-qwentts-sys = { path = "crates/native/qwentts-sys" }
 rfa-transcribe-sys = { path = "crates/native/transcribe-sys" }
 rfa-apple-translation-sys = { path = "crates/native/apple-translation-sys" }

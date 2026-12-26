@@ -1,0 +1,45 @@
+[package]
+name = "rfa-voice-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless full-duplex bidirectional voice host daemon for aura-voice-rpc/v1"
+
+[[bin]]
+name = "rfa-voice-host"
+path = "src/main.rs"
+
+[features]
+default = []
+# Deterministic scripted providers for automated dual-process E2E verification ONLY.
+# Off by default: production builds never compile test fixtures or mock backends.
+test-fixtures = ["rfa-ports/fakes"]
+
+[dependencies]
+libc = { workspace = true }
+parking_lot = { workspace = true }
+rfa-audio = { workspace = true }
+rfa-config = { workspace = true }
+rfa-media = { workspace = true }
+rfa-models = { workspace = true }
+rfa-ports = { workspace = true }
+rfa-protocol = { workspace = true }
+rfa-providers = { workspace = true }
+rfa-session = { workspace = true }
+rfa-voice-host-client = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+rfa-ports = { workspace = true, features = ["fakes"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

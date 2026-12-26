@@ -8,6 +8,7 @@ pub mod companion;
 #[cfg(any(test, feature = "test-double"))]
 pub mod mock;
 pub mod transport;
+pub mod voice_rpc;
 
 use std::fmt;
 

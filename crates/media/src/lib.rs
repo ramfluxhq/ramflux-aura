@@ -25,6 +25,7 @@ pub mod lang;
 pub mod rate;
 pub mod script;
 pub mod speakable;
+pub mod spoken_text;
 pub mod text_units;
 pub mod time;
 
@@ -37,4 +38,5 @@ pub use ids::{ClauseId, Direction, SegmentId};
 pub use lang::{Lang, UnknownLang};
 pub use rate::{InvalidSampleRate, SampleRate};
 pub use speakable::has_speakable_content;
+pub use spoken_text::SpokenTextFilter;
 pub use time::{Clock, ManualClock, MonoTime, SystemClock};

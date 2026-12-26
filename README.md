@@ -66,6 +66,8 @@ ramflux-aura/
 │   ├── desktop-ui/       # egui view layer
 │   ├── i18n/             # Internationalization (EN, ZH-CN)
 │   ├── adapters/         # MT/TTS adapters (translation, voice synthesis)
+│   ├── voice-host/       # Headless full-duplex bidirectional voice daemon (rfa-voice-host)
+│   ├── voice-host-client/# Async Unix socket client SDK for aura-voice-rpc/v1
 │   └── testkit/          # Test utilities and mocks
 ├── docs/                 # Documentation
 └── scripts/              # Build and CI scripts
@@ -80,6 +82,7 @@ ramflux-aura/
 | [Architecture Overview](docs/architecture.md) | System design, crate map, data flow, threading model |
 | [Protocol Specification](docs/protocol.md) | Commands, events, error codes, transport details |
 | [Companion Protocol](docs/companion-protocol.md) | `aura-companion/v1` mobile-to-desktop passthrough and safety gates |
+| [Voice Host Protocol](docs/voice-host-protocol.md) | `aura-voice-rpc/v1` headless dual-track full-duplex voice daemon |
 | [CHANGELOG](CHANGELOG.md) | Release history and changes |
 | [CONTRIBUTING](CONTRIBUTING.md) | How to contribute |
 

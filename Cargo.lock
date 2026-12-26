@@ -4368,6 +4368,43 @@ name = "rfa-transcribe-sys"
 version = "0.1.0"
 
 [[package]]
+name = "rfa-voice-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "parking_lot",
+ "rfa-audio",
+ "rfa-config",
+ "rfa-media",
+ "rfa-models",
+ "rfa-ports",
+ "rfa-protocol",
+ "rfa-providers",
+ "rfa-session",
+ "rfa-voice-host-client",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rfa-voice-host-client"
+version = "0.1.0"
+dependencies = [
+ "rfa-config",
+ "rfa-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
